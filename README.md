@@ -43,10 +43,11 @@ All three clients share the same behaviour, tuned per platform:
 
 ## Zero-upload guarantee
 
-With the default configuration, no code path in this repo POSTs your audio
-anywhere. The web library only GETs model files (verified end-to-end with
-full network logging — see [`web/README.md`](web/README.md)); the desktop
-clients work with Wi-Fi off. The single exception is the web library's
+With the default configuration, no code path in this repo sends your audio
+off your machine. The web library only GETs model files (verified end-to-end
+with full network logging — see [`web/README.md`](web/README.md)); the desktop
+clients work with Wi-Fi off. The Windows client hands audio to its own
+`whisper-server` process over `127.0.0.1`, which no other machine can reach. The single exception is the web library's
 `slowDevice: 'server'` opt-in, which sends audio to a fallback URL **you**
 configure — typically your own `server/` deployment.
 

@@ -85,7 +85,7 @@ Or from a clone of the repo: `powershell -ExecutionPolicy Bypass -File win\insta
 
 This will:
 - Install AutoHotkey v2 and ffmpeg via winget
-- Download whisper.cpp release binaries (`whisper-cli.exe` and its DLLs)
+- Download whisper.cpp release binaries (`whisper-server.exe`, `whisper-cli.exe` and their DLLs)
 - Download the base English whisper model (~141 MB)
 - Auto-detect your microphone (only if none is configured yet) into `config.ini`
 - Create a shortcut in the Startup folder so MicText runs at login
@@ -122,7 +122,7 @@ Saving or reloading re-enables the hold-to-talk hotkey immediately, including wh
 
 Windows settings regression checks (requires AutoHotkey v2 and ffmpeg): `powershell -ExecutionPolicy Bypass -File win\test\settings.ps1`. These use synthetic levels and an isolated config, without accessing a microphone.
 
-Full dictation check (requires an installed model and ffmpeg): `powershell -ExecutionPolicy Bypass -File win\test\transcription.ps1`. It uses locally synthesized speech to check short recordings, release, the speech gate, Whisper, and insertion into a temporary test textbox.
+Full dictation check (requires an installed model and ffmpeg): `powershell -ExecutionPolicy Bypass -File win\test\transcription.ps1`. It uses locally synthesized speech to check short recordings, release, the speech gate, Whisper, and insertion into a temporary test textbox. It also checks that the server stays loaded between utterances, answers on loopback only and only under its random path, is replaced by `whisper-cli` when it dies mid-hold, restarts on the next hold, and stops with the app. Run it with the desktop unlocked: it activates a window and types into it.
 
 ### CLI
 
@@ -242,7 +242,7 @@ These tests confirm the setup works end-to-end. Perform them on a Windows 10/11 
 ## Architecture
 
 - **ffmpeg** captures audio from the PC's microphone (DirectShow/dshow)
-- **whisper.cpp** (offline binary) transcribes the audio using a local model
+- **whisper.cpp** (offline binary) transcribes the audio using a local model. `whisper-server.exe` starts on your first hold and keeps the model in memory (about 270 MB for the base model) until you exit MicText, so each release pays for transcription only. It listens on `127.0.0.1` at a port it picks and a random path, and other machines cannot reach it. If it is missing or fails, `whisper-cli.exe` transcribes that utterance instead
 - **AutoHotkey** handles the hotkey, types the result, draws the waveform pill (GDI+), and swaps tray icons
 - Tray icons live in `win/icons/` (regenerate with `win\icons\generate-icons.ps1`)
 - All processing happens locally; no data leaves your PC

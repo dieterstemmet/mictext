@@ -9,6 +9,23 @@ const BENCH_SECONDS = 1
 // nothing for minutes, legitimately.
 const STALL_MS = 30000
 
+// An adapter request can hang like a model load can; nothing else bounds it.
+const ADAPTER_MS = 3000
+
+// The WebGPU path runs the encoder in 16-bit floats (see worker.js). An
+// adapter without them, or no adapter within ADAPTER_MS, goes straight to WASM.
+async function pickDevice() {
+  try {
+    const adapter = await Promise.race([
+      navigator.gpu.requestAdapter(),
+      new Promise((resolve) => setTimeout(resolve, ADAPTER_MS)),
+    ])
+    return adapter.features.has('shader-f16') ? 'webgpu' : 'wasm'
+  } catch {
+    return 'wasm'
+  }
+}
+
 export function createTranscriber(opts = {}) {
   const {
     // tiny.en by default: whisper-base's inference footprint exceeds WebKit's
@@ -30,6 +47,7 @@ export function createTranscriber(opts = {}) {
 
   let worker = null
   let loadPromise = null
+  let disposals = 0
   const t = { state: 'idle', mode: 'device' }
 
   // Serialize requests: concurrent callers would otherwise clobber onmessage.
@@ -93,37 +111,41 @@ export function createTranscriber(opts = {}) {
     t.state = t.mode === 'unsupported' ? 'unsupported' : 'idle'
   }
 
-  // Load AND benchmark: both are webgpu-hang-prone, so both live inside the
-  // per-device attempt — a benchmark failure on webgpu gets the wasm retry
-  // too (and can no longer reject the cached loadPromise permanently).
+  // Load AND benchmark on a fresh worker: both are webgpu-hang-prone, so both
+  // live inside the per-device attempt. Resolves to the benchmark time, or
+  // null when the device could not load or run the model.
   async function attemptLoad(device) {
-    worker = createWorker()
-    await request({ type: 'load', model, modelBaseUrl, device }, undefined, STALL_MS)
-    return benchmark()
+    if (worker) worker.terminate()
+    worker = null
+    try {
+      worker = createWorker()
+      await request({ type: 'load', model, modelBaseUrl, device }, undefined, STALL_MS)
+      return await benchmark()
+    } catch {
+      return null
+    }
   }
+
+  const unusable = (elapsedMs) => elapsedMs === null || elapsedMs > slowThresholdMs
 
   t.load = function load() {
     if (loadPromise) return loadPromise
+    // dispose() abandons this load: from then on it starts no worker and
+    // judges nothing, because `worker` may belong to the load() that followed.
+    const started = disposals
+    const abandoned = () => started !== disposals
     loadPromise = (async () => {
       t.state = 'loading-model'
-      const device = typeof navigator !== 'undefined' && navigator.gpu ? 'webgpu' : 'wasm'
-      let elapsedMs
-      try {
-        elapsedMs = await attemptLoad(device)
-      } catch (e) {
-        // WebGPU can be present but broken (requestAdapter always fails) or
-        // HUNG (adapter exists, session never completes — stall timeout) —
-        // retry on WASM before giving up. A wasm-first attempt that fails
-        // has nowhere left to retry.
-        if (device !== 'webgpu') return degrade()
-        if (worker) { worker.terminate(); worker = null }
-        try {
-          elapsedMs = await attemptLoad('wasm')
-        } catch (e2) {
-          return degrade()
-        }
-      }
-      if (elapsedMs > slowThresholdMs) degrade()
+      const device = await pickDevice()
+      let elapsedMs = abandoned() ? null : await attemptLoad(device)
+      // WebGPU can be present but broken (the load fails), HUNG (the stall
+      // timeout fires) or slow on its first inference, which compiles its
+      // shaders. Each gets one attempt on WASM before the device is judged.
+      // A wasm-first attempt has nowhere left to retry.
+      if (device === 'webgpu' && unusable(elapsedMs) && !abandoned()) elapsedMs = await attemptLoad('wasm')
+      if (abandoned()) {
+        if (!loadPromise) t.state = 'idle'
+      } else if (unusable(elapsedMs)) degrade()
       else t.state = 'idle'
     })()
     return loadPromise
@@ -178,6 +200,7 @@ export function createTranscriber(opts = {}) {
   }
 
   t.dispose = function dispose() {
+    disposals++
     _workerReset()
     loadPromise = null
   }

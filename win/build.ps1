@@ -59,6 +59,7 @@ try {
     Copy-Item -LiteralPath $ffmpeg.FullName -Destination "$package\bin\ffmpeg.exe"
     $whisper = Get-ChildItem -LiteralPath "$stage\whisper" -Filter whisper-cli.exe -File -Recurse | Select-Object -First 1
     Copy-Item -LiteralPath $whisper.FullName -Destination "$package\bin\whisper-cli.exe"
+    Copy-Item -LiteralPath (Join-Path $whisper.DirectoryName 'whisper-server.exe') -Destination "$package\bin\whisper-server.exe"
     Get-ChildItem -LiteralPath $whisper.DirectoryName -Filter '*.dll' -File | Where-Object {
         $_.Name -eq 'whisper.dll' -or $_.Name -like 'ggml*.dll'
     } | Copy-Item -Destination "$package\bin"
