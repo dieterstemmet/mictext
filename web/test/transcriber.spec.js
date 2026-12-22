@@ -23,9 +23,16 @@ function fakeWorker({ elapsedMs = 100, failLoad = false, failDevice = null } = {
   return w
 }
 
-function withGpu(fn) {
+// features: what the adapter reports. null = requestAdapter finds no adapter;
+// 'throw' = requestAdapter rejects.
+function withGpu(fn, features = ['shader-f16']) {
   return async () => {
-    globalThis.navigator.gpu = {}
+    globalThis.navigator.gpu = {
+      requestAdapter: async () => {
+        if (features === 'throw') throw new Error('adapter request failed')
+        return features && { features: new Set(features) }
+      },
+    }
     try {
       await fn()
     } finally {
@@ -65,6 +72,43 @@ describe('createTranscriber', () => {
     expect(t.mode).toBe('unsupported')
     expect(t.state).toBe('unsupported')
     await expect(t.transcribeBlob(new Blob([new Uint8Array([1])]))).rejects.toThrow(/unsupported/)
+  })
+
+  // The WebGPU path needs 16-bit floats. A device without them must load on
+  // wasm at once, not fail a webgpu load (or wait out the stall timer) first.
+  const loadedDevices = async () => {
+    const devices = []
+    const t = createTranscriber({
+      createWorker: () => {
+        const w = fakeWorker()
+        const post = w.postMessage
+        w.postMessage = (msg) => { if (msg.type === 'load') devices.push(msg.device); post(msg) }
+        return w
+      },
+    })
+    await t.load()
+    expect(t.mode).toBe('device')
+    return devices
+  }
+
+  it('an adapter with 16-bit floats loads on webgpu', withGpu(async () => {
+    expect(await loadedDevices()).toEqual(['webgpu'])
+  }))
+
+  it('an adapter without 16-bit floats loads on wasm only', withGpu(async () => {
+    expect(await loadedDevices()).toEqual(['wasm'])
+  }, ['timestamp-query']))
+
+  it('no adapter loads on wasm only', withGpu(async () => {
+    expect(await loadedDevices()).toEqual(['wasm'])
+  }, null))
+
+  it('a failed adapter request loads on wasm only', withGpu(async () => {
+    expect(await loadedDevices()).toEqual(['wasm'])
+  }, 'throw'))
+
+  it('no navigator.gpu loads on wasm only', async () => {
+    expect(await loadedDevices()).toEqual(['wasm'])
   })
 
   it('webgpu present but broken -> retries wasm and succeeds', withGpu(async () => {

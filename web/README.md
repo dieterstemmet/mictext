@@ -172,16 +172,36 @@ is judged too slow to run Whisper locally and the policy below applies:
 | `'disable'` (default) | `t.mode = 'unsupported'`, `t.state = 'unsupported'`. `transcribeBlob()` rejects. `<mictext-mic>` hides itself. No audio ever leaves the device — appropriate when you have no fallback endpoint. |
 | `'server'` | `t.mode = 'server'`. `transcribeBlob()` uploads the audio blob to `${fallbackUrl}/transcribe` (`multipart/form-data`, `X-API-Key: fallbackApiKey`) instead of running it locally. Requires `fallbackUrl`; throws at construction time otherwise. This is the only path in this library that ever sends audio over the network. |
 
-Device selection (`'webgpu'` vs `'wasm'`) is a simple `navigator.gpu`
-presence check, not a real capability probe — see "Known limitation" below
-for how a broken-but-present WebGPU is handled.
+Device selection: `'webgpu'` when `navigator.gpu.requestAdapter()` returns
+an adapter with the `shader-f16` feature, `'wasm'` otherwise — see "Known
+limitation" below for how an adapter that is present but broken is handled.
 
 ## Model download
 
-The Whisper model (`onnx-community/whisper-tiny.en` by default, `dtype: 'q8'`) is
+The Whisper model (`onnx-community/whisper-tiny.en` by default) is
 fetched from huggingface.co on first use and cached by the browser (Cache
 Storage API), not re-downloaded on subsequent page loads on the same
-device/browser profile. Pass `onProgress` (headless) — or watch network
+device/browser profile.
+
+Which files load depends on the device (sizes for `whisper-tiny.en`):
+
+| Device | Encoder | Decoder | Download |
+| --- | --- | --- | --- |
+| `'webgpu'` | `encoder_model_fp16.onnx` (16.5 MB), on the GPU | `decoder_model_merged_quantized.onnx` (30.7 MB), on WASM | 47 MB |
+| `'wasm'` | `encoder_model_quantized.onnx` (10.1 MB) | `decoder_model_merged_quantized.onnx` (30.7 MB) | 41 MB |
+
+The 8-bit (quantized) files do not run on WebGPU: the decoder never finishes
+an inference and the encoder returns noise. Loading them there cost a
+30-second stall before the WASM retry on every page load, so the WebGPU path
+runs the encoder in 16-bit floats and leaves the decoder on WASM. A folder
+you host yourself (`modelBaseUrl`) needs `onnx/encoder_model_fp16.onnx`
+beside the quantized files; without it a WebGPU device fails that load and
+retries on WASM.
+
+Measured 2026-12-22 in Chromium with a working WebGPU adapter, model already
+cached, synthesized speech: the demo's button became usable 7.5 s after
+navigation (38.8 s before, 30 s of it the stall), a 3.4 s clip took 0.96-1.15 s
+(3.0 s before) and a 10.8 s clip 1.67-1.78 s (3.7 s before). Pass `onProgress` (headless) — or watch network
 activity — to show download progress on first run.
 
 ### Observed numbers (this verification run, real Chromium, real network, no GPU)
@@ -212,12 +232,11 @@ strict SLA.
 
 ### Known limitation: `navigator.gpu` presence != working WebGPU
 
-Device selection is `navigator.gpu ? 'webgpu' : 'wasm'`, a presence check
-rather than a real capability probe. On some environments (observed here:
+Device selection asks for an adapter and checks one feature; it does not
+prove the adapter can run the model. On some environments (observed here:
 headless Chromium, software rendering, no real/virtual GPU) `navigator.gpu`
-exists as an object but `requestAdapter()` unconditionally fails at
-model-load time (`no available backend found ... Failed to get GPU
-adapter`). `transcriber.js` handles this: a failed `'webgpu'` load
+exists as an object but model load fails (`no available backend found ...
+Failed to get GPU adapter`). `transcriber.js` handles this: a failed `'webgpu'` load
 terminates that worker and retries once on a fresh worker with `'wasm'`,
 running the normal benchmark on success. Some adapters HANG instead of
 failing (the session compiles forever) — a 30-second stall detector treats

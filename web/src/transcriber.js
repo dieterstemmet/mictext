@@ -9,6 +9,17 @@ const BENCH_SECONDS = 1
 // nothing for minutes, legitimately.
 const STALL_MS = 30000
 
+// The WebGPU path runs the encoder in 16-bit floats (see worker.js). An
+// adapter without them, or no adapter at all, goes straight to WASM.
+async function pickDevice() {
+  try {
+    const adapter = await navigator.gpu.requestAdapter()
+    return adapter.features.has('shader-f16') ? 'webgpu' : 'wasm'
+  } catch {
+    return 'wasm'
+  }
+}
+
 export function createTranscriber(opts = {}) {
   const {
     // tiny.en by default: whisper-base's inference footprint exceeds WebKit's
@@ -106,7 +117,7 @@ export function createTranscriber(opts = {}) {
     if (loadPromise) return loadPromise
     loadPromise = (async () => {
       t.state = 'loading-model'
-      const device = typeof navigator !== 'undefined' && navigator.gpu ? 'webgpu' : 'wasm'
+      const device = await pickDevice()
       let elapsedMs
       try {
         elapsedMs = await attemptLoad(device)

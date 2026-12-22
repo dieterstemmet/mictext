@@ -2,6 +2,19 @@ import { pipeline, env } from '@huggingface/transformers'
 
 let asr = null
 
+// Which model files load, and where each runs. The 8-bit (q8) files never
+// finish an inference on WebGPU: the decoder hangs and the encoder returns
+// noise. On WebGPU the encoder therefore runs in 16-bit floats, and the
+// decoder stays 8-bit on WASM. The encoder is most of the work, and this
+// pair downloads 47 MB against 41 MB for the all-8-bit pair WASM uses.
+const BACKENDS = {
+  webgpu: {
+    dtype: { encoder_model: 'fp16', decoder_model_merged: 'q8' },
+    device: { encoder_model: 'webgpu', decoder_model_merged: 'wasm' },
+  },
+  wasm: { dtype: 'q8', device: 'wasm' },
+}
+
 self.onmessage = async ({ data }) => {
   try {
     if (data.type === 'load') {
@@ -10,8 +23,7 @@ self.onmessage = async ({ data }) => {
         env.localModelPath = data.modelBaseUrl
       }
       asr = await pipeline('automatic-speech-recognition', data.model, {
-        dtype: 'q8',
-        device: data.device, // 'webgpu' | 'wasm'
+        ...BACKENDS[data.device], // 'webgpu' | 'wasm'
         progress_callback: (p) => self.postMessage({ type: 'progress', progress: p }),
       })
       self.postMessage({ type: 'ready' })
