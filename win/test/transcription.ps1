@@ -84,6 +84,8 @@ RunTest() {
         for address in SysGetIPAddresses()
             Check(!Reachable(address, serverPath "/health"), "The server must not listen on " address)
         ; Without the run's secret path no route answers, to a web page or another account.
+        Check(serverPort && ListeningPort(serverPid) = serverPort, "The port in use must be the one Windows lists for the server process; got " serverPort)
+        Check(!ListeningPort(ProcessExist()), "A process that listens on nothing has no port")
         Check(StrLen(serverPath) = 33, "Each run needs its own 128-bit path; got " serverPath)
         for route in ["/health", "/inference", "/load", "/"]
             Check(Reachable("127.0.0.1", route) = 404, route " must not answer without the secret path; got " Reachable("127.0.0.1", route))
@@ -150,6 +152,7 @@ Reachable(host, route) {
     global serverPort
     try {
         request := ComObject("WinHttp.WinHttpRequest.5.1")
+        request.SetProxy(1) ; direct: the secret path must not reach a proxy, nor a proxy answer for the server
         request.SetTimeouts(0, 1000, 1000, 1000)
         request.Open(route = "/inference" || route = "/load" ? "POST" : "GET", "http://" host ":" serverPort route, false)
         request.Send()

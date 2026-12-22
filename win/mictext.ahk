@@ -1072,8 +1072,9 @@ IsArtifact(text) {
 ; -- resident transcriber ----------------------------------------------------
 ; A new whisper-cli per utterance reloads the model every time. One
 ; whisper-server keeps it loaded, so a release pays for inference only. The
-; server binds 127.0.0.1, and every route sits under a random path made for
-; that run, so a web page or another account that finds the port gets a 404.
+; server binds 127.0.0.1 on a port it picks itself, and every route sits under
+; a random path made for that run, so a web page or another account that
+; finds the port gets a 404.
 
 StartServer() {
     global serverProc, serverPid, serverPort, serverPath, serverModel, serverStarted, serverReady
@@ -1082,11 +1083,13 @@ StartServer() {
     if ServerAlive() && serverModel = model
         return
     StopServer()
-    if !FileExist(WHISPER_SERVER) || !(port := FreeLoopbackPort()) || !(path := SecretPath())
+    if !FileExist(WHISPER_SERVER) || !(path := SecretPath())
         return
     ; Greedy decoding (-bs 1 -bo 1): beam search took longer and was no more
     ; accurate on the 80 synthetic clips measured.
-    try Run('"' WHISPER_SERVER '" -m "' model '" --host 127.0.0.1 --port ' port ' --request-path ' path ' -bs 1 -bo 1 -nt', BIN_DIR, "Hide", &pid)
+    ; --port 0: the server binds a free port itself, read back in WaitForServer.
+    ; A port chosen here would be free for another process to take first.
+    try Run('"' WHISPER_SERVER '" -m "' model '" --host 127.0.0.1 --port 0 --request-path ' path ' -bs 1 -bo 1 -nt', BIN_DIR, "Hide", &pid)
     catch
         return
     ; PROCESS_TERMINATE | PROCESS_SET_QUOTA | SYNCHRONIZE
@@ -1094,9 +1097,11 @@ StartServer() {
         try ProcessClose(pid)
         return
     }
-    EndWithApp(proc)
-    serverProc := proc, serverPid := pid, serverPort := port, serverPath := path, serverModel := model
+    serverProc := proc, serverPid := pid, serverPort := 0, serverPath := path, serverModel := model
     serverStarted := A_TickCount, serverReady := false
+    ; A server that would outlive MicText is not used.
+    if !EndWithApp(proc)
+        StopServer()
 }
 
 ; 128 random bits from Windows' generator (RtlGenRandom), as a URL path.
@@ -1126,32 +1131,35 @@ StopServer() {
 }
 
 ; Windows closes this job when MicText exits for any reason, a crash included,
-; and ends the server with it.
+; and ends the server with it. False when the process could not be put in it.
 EndWithApp(proc) {
     static job := 0
     if !job {
-        job := DllCall("CreateJobObject", "ptr", 0, "ptr", 0, "ptr")
+        made := DllCall("CreateJobObject", "ptr", 0, "ptr", 0, "ptr")
         info := Buffer(A_PtrSize = 8 ? 144 : 112, 0) ; JOBOBJECT_EXTENDED_LIMIT_INFORMATION
         NumPut("uint", 0x2000, info, 16)             ; JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        DllCall("SetInformationJobObject", "ptr", job, "int", 9, "ptr", info, "uint", info.Size)
+        if !made || !DllCall("SetInformationJobObject", "ptr", made, "int", 9, "ptr", info, "uint", info.Size)
+            return false
+        job := made
     }
-    DllCall("AssignProcessToJobObject", "ptr", job, "ptr", proc)
+    return DllCall("AssignProcessToJobObject", "ptr", job, "ptr", proc) != 0
 }
 
-; Ask Windows for an unused port on 127.0.0.1.
-FreeLoopbackPort() {
-    port := 0
-    DllCall("ws2_32\WSAStartup", "ushort", 0x0202, "ptr", Buffer(512))
-    sock := DllCall("ws2_32\socket", "int", 2, "int", 1, "int", 6, "ptr") ; AF_INET, SOCK_STREAM, TCP
-    addr := Buffer(16, 0)
-    NumPut("ushort", 2, addr)             ; AF_INET, port 0 = any
-    NumPut("uint", 0x0100007F, addr, 4)   ; 127.0.0.1
-    if !DllCall("ws2_32\bind", "ptr", sock, "ptr", addr, "int", 16)
-        && !DllCall("ws2_32\getsockname", "ptr", sock, "ptr", addr, "int*", 16)
-        port := DllCall("ws2_32\ntohs", "ushort", NumGet(addr, 2, "ushort"), "ushort")
-    DllCall("ws2_32\closesocket", "ptr", sock)
-    DllCall("ws2_32\WSACleanup")
-    return port
+; The loopback port a process listens on, from Windows' table of listeners by
+; owner. 0 until it listens.
+ListeningPort(pid) {
+    table := Buffer(65536)
+    ; AF_INET, TCP_TABLE_OWNER_PID_LISTENER
+    if DllCall("iphlpapi\GetExtendedTcpTable", "ptr", table, "uint*", table.Size, "int", 0, "uint", 2, "int", 3, "uint", 0)
+        return 0
+    loop NumGet(table, 0, "uint") {
+        row := 4 + (A_Index - 1) * 24 ; MIB_TCPROW_OWNER_PID: state, local address, local port, remote address, remote port, pid
+        if (NumGet(table, row + 20, "uint") = pid && NumGet(table, row + 4, "uint") = 0x0100007F) {
+            port := NumGet(table, row + 8, "uint") ; network byte order
+            return ((port & 0xFF) << 8) | ((port >> 8) & 0xFF)
+        }
+    }
+    return 0
 }
 
 ServerRequest(method, path) {
@@ -1166,11 +1174,17 @@ ServerRequest(method, path) {
 }
 
 ; Send, then poll, so hotkeys and timers keep running as they did under RunWait.
-ServerResponse(request, body := "") {
+; Inference gets no time limit: a long hold on a slow PC takes as long as it takes.
+ServerResponse(request, body := "", limitMs := 0) {
+    began := A_TickCount
     request.Send(body)
     while !request.WaitForResponse(0) {
         if !ServerAlive()
             throw Error("whisper-server stopped")
+        if (limitMs && A_TickCount - began > limitMs) {
+            request.Abort()
+            throw Error("whisper-server did not answer")
+        }
         Sleep(10)
     }
     return request
@@ -1180,11 +1194,15 @@ ServerResponse(request, body := "") {
 ; release before that. The wait is counted from the server's start, so a
 ; server that never reports ready costs 10 s once, then one check per release.
 WaitForServer() {
-    global serverReady, serverStarted
+    global serverReady, serverStarted, serverPort, serverPid
     while !serverReady && ServerAlive() {
-        try {
-            health := ServerResponse(ServerRequest("GET", "/health"))
-            serverReady := health.Status = 200 && InStr(health.ResponseText, '"ok"')
+        if !serverPort
+            serverPort := ListeningPort(serverPid)
+        if serverPort {
+            try {
+                health := ServerResponse(ServerRequest("GET", "/health"), , 2000)
+                serverReady := health.Status = 200 && InStr(health.ResponseText, '"ok"')
+            }
         }
         if serverReady || A_TickCount - serverStarted > 10000
             break

@@ -164,6 +164,13 @@ describe('createTranscriber', () => {
     expect(t.state).toBe('idle')
   }))
 
+  it('a worker that cannot be constructed degrades instead of rejecting load()', async () => {
+    const t = createTranscriber({ createWorker: () => { throw new Error('blocked by security policy') } })
+    await t.load()
+    expect(t.mode).toBe('unsupported')
+    expect(t.state).toBe('unsupported')
+  })
+
   it('webgpu present but broken -> retries wasm and succeeds', withGpu(async () => {
     const workers = []
     const t = createTranscriber({
@@ -462,5 +469,24 @@ describe('slow-device policy', () => {
       // leaked timer of the disposed request
       if (workers.length > 1) expect(workers[1].terminated).toBe(false)
     } finally { vi.useRealTimers() }
+  }))
+
+  // A disposed load must stop: its wasm retry would terminate the worker of
+  // the load() that followed.
+  it('dispose() during a webgpu load abandons it and the next load keeps its worker', withGpu(async () => {
+    const workers = []
+    const t = createTranscriber({ createWorker: () => {
+      const w = workers.length === 0 ? silentWorker() : fakeWorker()
+      workers.push(w); return w
+    } })
+    const first = t.load()
+    await new Promise((r) => setTimeout(r, 0)) // the adapter answered; the load message is out
+    expect(workers.length).toBe(1)
+    t.dispose()
+    await Promise.all([first, t.load()])
+    expect(workers.length).toBe(2)
+    expect(workers[1].terminated).toBe(false)
+    expect(t.mode).toBe('device')
+    expect(t.state).toBe('idle')
   }))
 })

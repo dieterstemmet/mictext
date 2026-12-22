@@ -116,8 +116,9 @@ export function createTranscriber(opts = {}) {
   // null when the device could not load or run the model.
   async function attemptLoad(device) {
     if (worker) worker.terminate()
-    worker = createWorker()
+    worker = null
     try {
+      worker = createWorker()
       await request({ type: 'load', model, modelBaseUrl, device }, undefined, STALL_MS)
       return await benchmark()
     } catch {
@@ -129,23 +130,22 @@ export function createTranscriber(opts = {}) {
 
   t.load = function load() {
     if (loadPromise) return loadPromise
+    // dispose() abandons this load: from then on it starts no worker and
+    // judges nothing, because `worker` may belong to the load() that followed.
     const started = disposals
+    const abandoned = () => started !== disposals
     loadPromise = (async () => {
       t.state = 'loading-model'
       const device = await pickDevice()
-      // Disposed while the adapter was asked: start no worker. A later
-      // load() owns the next one.
-      if (started !== disposals) {
-        if (!loadPromise) t.state = 'idle'
-        return
-      }
-      let elapsedMs = await attemptLoad(device)
+      let elapsedMs = abandoned() ? null : await attemptLoad(device)
       // WebGPU can be present but broken (the load fails), HUNG (the stall
       // timeout fires) or slow on its first inference, which compiles its
       // shaders. Each gets one attempt on WASM before the device is judged.
       // A wasm-first attempt has nowhere left to retry.
-      if (device === 'webgpu' && unusable(elapsedMs)) elapsedMs = await attemptLoad('wasm')
-      if (unusable(elapsedMs)) degrade()
+      if (device === 'webgpu' && unusable(elapsedMs) && !abandoned()) elapsedMs = await attemptLoad('wasm')
+      if (abandoned()) {
+        if (!loadPromise) t.state = 'idle'
+      } else if (unusable(elapsedMs)) degrade()
       else t.state = 'idle'
     })()
     return loadPromise

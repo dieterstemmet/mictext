@@ -242,7 +242,7 @@ These tests confirm the setup works end-to-end. Perform them on a Windows 10/11 
 ## Architecture
 
 - **ffmpeg** captures audio from the PC's microphone (DirectShow/dshow)
-- **whisper.cpp** (offline binary) transcribes the audio using a local model. `whisper-server.exe` starts on your first hold and keeps the model in memory (about 270 MB for the base model) until you exit MicText, so each release pays for transcription only. It listens on `127.0.0.1` at a random port and path, and other machines cannot reach it. If it is missing or fails, `whisper-cli.exe` transcribes that utterance instead
+- **whisper.cpp** (offline binary) transcribes the audio using a local model. `whisper-server.exe` starts on your first hold and keeps the model in memory (about 270 MB for the base model) until you exit MicText, so each release pays for transcription only. It listens on `127.0.0.1` at a port it picks and a random path, and other machines cannot reach it. If it is missing or fails, `whisper-cli.exe` transcribes that utterance instead
 - **AutoHotkey** handles the hotkey, types the result, draws the waveform pill (GDI+), and swaps tray icons
 - Tray icons live in `win/icons/` (regenerate with `win\icons\generate-icons.ps1`)
 - All processing happens locally; no data leaves your PC
