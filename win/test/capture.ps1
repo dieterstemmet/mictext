@@ -96,6 +96,7 @@ RunTests() {
     cfgMic := "Synthetic tone"
     cfgModel := "test.bin"
     cfgMinMs := 50
+    WHISPER_SERVER := "" ; These checks stub transcription; start no server.
     SPEECH_FRAMES := 999999 ; These recovery checks must never insert text.
     transcribeChecks := 0
     failTranscribe := false

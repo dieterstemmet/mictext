@@ -45,6 +45,7 @@ RunTest() {
         BIN_DIR := APP_DIR "\bin"
         MODEL_DIR := APP_DIR "\models"
         WHISPER := BIN_DIR "\whisper-cli.exe"
+        WHISPER_SERVER := BIN_DIR "\whisper-server.exe"
         FFMPEG := BIN_DIR "\ffmpeg.exe"
     }
     RAW := A_ScriptDir "\audio.pcm"
@@ -54,35 +55,48 @@ RunTest() {
     TERMS_FILE := A_ScriptDir "\terms.json"
     cfgMic := "Synthetic speech"
     boundHotkey := "F13"
-    testTalkHeld := true
+    testTalkHeld := false
     failed := false
     lastNotice := ""
     try {
-        ; StartRecording uses the real command, with just its input replaced.
-        StartRecording()
-        Check(recPid, "Capture must start; settings=" (!!settingsGui) "; processing=" processing "; blocked=" cancelledHold)
-        Sleep(2000)
-        Check(FileExist(RAW) && FileGetSize(RAW) > 16000,
-            "Short recording must reach disk before ffmpeg is terminated; capture=" recPid
-            . "; held=" TalkKeyHeld() "; blocked=" cancelledHold "; processing=" processing
-            . "; bytes=" (FileExist(RAW) ? FileGetSize(RAW) : 0) "; notice=" lastNotice)
-        ; Finish the phrase, then exercise release, the speech gate and SendText.
-        Sleep(1500)
+        Check(AudioCtx(3 * 32000) = 512, "A short clip keeps the 512-frame floor; got " AudioCtx(3 * 32000))
+        Check(AudioCtx(20 * 32000) = 1064, "A 20 s clip gets its length plus margin; got " AudioCtx(20 * 32000))
+        Check(AudioCtx(29 * 32000) = 0 && AudioCtx(90 * 32000) = 0, "Clips near or past 30 s use Whisper's full window")
+        ; A newline would be typed as Enter and could submit the form being dictated into.
+        Check(CleanTranscript(" One two.`n Three.`r`n") = "One two. Three.",
+            "Segments must join into one line; got: " CleanTranscript(" One two.`n Three.`r`n"))
+
         g := Gui(, "MicText transcription test")
         textbox := g.AddEdit("w500 h80")
         g.Show()
-        WinActivate(g.Hwnd)
-        Check(WinWaitActive(g.Hwnd, , 2), "Test textbox must be active before transcription")
-        textbox.Focus()
-        testTalkHeld := false
-        StopRecording()
-        ; Let this script's own GUI process the input messages from SendText.
-        Sleep(100)
-        Check(InStr(StrLower(textbox.Value), "quick brown fox"),
-            "Whisper must transcribe and insert speech into the textbox; speech frames: " speechFrames
-            "; transcript: " lastText "; textbox: " textbox.Value)
+
+        cli := WHISPER
+        WHISPER := A_ScriptDir "\absent-cli.exe" ; only the resident server can answer
+        Dictate("resident server")
+        resident := serverPid
+        firstPath := serverPath
+        Check(resident && ProcessExist(resident), "The server must stay loaded after an utterance")
+        Check(Reachable("127.0.0.1", serverPath "/health") = 200, "The server must answer on loopback")
+        for address in SysGetIPAddresses()
+            Check(!Reachable(address, serverPath "/health"), "The server must not listen on " address)
+        ; Without the run's secret path no route answers, to a web page or another account.
+        Check(StrLen(serverPath) = 33, "Each run needs its own 128-bit path; got " serverPath)
+        for route in ["/health", "/inference", "/load", "/"]
+            Check(Reachable("127.0.0.1", route) = 404, route " must not answer without the secret path; got " Reachable("127.0.0.1", route))
+        Dictate("second utterance")
+        Check(serverPid = resident, "A second utterance must reuse the loaded server")
+
+        ; A server that dies during a hold must not lose the utterance.
+        WHISPER := cli
+        Dictate("one-shot fallback", true)
+
+        WHISPER := A_ScriptDir "\absent-cli.exe"
+        Dictate("restarted server")
+        Check(serverPid != resident && ProcessExist(serverPid), "The next hold must start a new server")
+        Check(serverPath != firstPath, "A new server must get a new secret path")
+        FileAppend(serverPid, A_ScriptDir "\server.pid")
         g.Destroy()
-        FileAppend("PASS: short capture, release, speech gate, Whisper transcription, textbox insertion`n", "*")
+        FileAppend("PASS: capture, release, speech gate, resident server, loopback only, one-shot fallback, restart, textbox insertion`n", "*")
     } catch as e {
         CancelCapture()
         FileAppend("FAIL: " e.Message " at " e.Line "`n", "*")
@@ -91,6 +105,47 @@ RunTest() {
     Gdip_Shutdown()
     if failed
         ExitApp(1)
+}
+Dictate(label, killServer := false) {
+    global
+    textbox.Value := ""
+    lastText := ""
+    testTalkHeld := true
+    ; StartRecording uses the real command, with just its input replaced.
+    StartRecording()
+    Check(recPid, label ": capture must start; settings=" (!!settingsGui) "; processing=" processing "; blocked=" cancelledHold)
+    Sleep(2000)
+    Check(FileExist(RAW) && FileGetSize(RAW) > 16000,
+        label ": short recording must reach disk before ffmpeg is terminated; capture=" recPid
+        . "; bytes=" (FileExist(RAW) ? FileGetSize(RAW) : 0) "; notice=" lastNotice)
+    ; Finish the phrase, then exercise release, the speech gate and SendText.
+    Sleep(1500)
+    if killServer {
+        ProcessClose(serverPid)
+        ProcessWaitClose(serverPid, 2)
+    }
+    FocusTestTextbox()
+    testTalkHeld := false
+    StopRecording()
+    ; Let this script's own GUI process the input messages from SendText.
+    Sleep(100)
+    Check(InStr(StrLower(textbox.Value), "quick brown fox"),
+        label ": Whisper must transcribe and insert speech into the textbox; speech frames: " speechFrames
+        . "; transcript: " lastText "; textbox: " textbox.Value "; notice=" lastNotice)
+    Check(!InStr(textbox.Value, "`n"), label ": the transcript must be typed as one line")
+    Check(!FileExist(RAW) && !FileExist(WAV) && !FileExist(OUT), label ": no audio or transcript file may remain")
+}
+; The HTTP status a route answers with, or 0 when nothing answers.
+Reachable(host, route) {
+    global serverPort
+    try {
+        request := ComObject("WinHttp.WinHttpRequest.5.1")
+        request.SetTimeouts(0, 1000, 1000, 1000)
+        request.Open(route = "/inference" || route = "/load" ? "POST" : "GET", "http://" host ":" serverPort route, false)
+        request.Send()
+        return request.Status
+    } catch
+        return 0
 }
 FocusTestTextbox() {
     global g, textbox
@@ -111,6 +166,12 @@ Check(ok, message) {
         & $ahk /ErrorStdOut $path | Out-Host
     }
     if ($LASTEXITCODE -ne 0) { throw "Transcription checks failed ($LASTEXITCODE)" }
+    # Windows ends the server with the app, however the app exits.
+    $serverId = [int](Get-Content -LiteralPath (Join-Path $tempDir 'server.pid'))
+    $deadline = (Get-Date).AddSeconds(3)
+    while ((Get-Process -Id $serverId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    if (Get-Process -Id $serverId -ErrorAction SilentlyContinue) { throw 'whisper-server must stop when MicText exits' }
+    Write-Host 'PASS: whisper-server stopped with the app'
 } finally {
     if ((Split-Path $tempDir -Parent) -ne [IO.Path]::GetTempPath().TrimEnd('\')) { throw 'Unexpected test directory' }
     Remove-Item -LiteralPath $tempDir -Recurse -Force

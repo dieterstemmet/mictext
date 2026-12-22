@@ -6,6 +6,7 @@
 ;@Ahk2Exe-SetVersion 0.2.0.0
 ; MicText: hold hotkey, speak, release -> text typed at the cursor.
 ; Fully on-device: ffmpeg records, whisper.cpp transcribes, nothing leaves the PC.
+; whisper-server keeps the model loaded and listens on 127.0.0.1 only.
 ; Config: %USERPROFILE%\.mictext\config.ini  (tray icon -> Settings...)
 ; Tray: brand icons (idle / recording). Waveform: iOS-style rounded pill (GDI+).
 
@@ -20,6 +21,7 @@ MODEL_DIR := APP_DIR "\models"
 ICON_DIR  := APP_DIR "\icons"
 FFMPEG    := A_IsCompiled ? BIN_DIR "\ffmpeg.exe" : "ffmpeg"
 WHISPER   := BIN_DIR "\whisper-cli.exe"
+WHISPER_SERVER := BIN_DIR "\whisper-server.exe"
 ICON_IDLE := ICON_DIR "\mictext.ico"
 ICON_REC  := ICON_DIR "\mictext-rec.ico"
 
@@ -41,6 +43,16 @@ cfgMinMs  := 300
 ; web reference rate-derives it; see the framesForRate note in silence.js).
 SPEECH_DB     := 12
 SPEECH_FRAMES := 10
+
+; Resident transcriber. serverProc is an open process handle: while it is held
+; Windows cannot give the server's PID to another process.
+serverProc := 0
+serverPid := 0
+serverPort := 0
+serverPath := ""
+serverModel := ""
+serverReady := false
+AUDIO_CTX_MIN := 512
 
 recPid := 0
 processing := false ; owns the audio files until stop/transcription has finished
@@ -227,10 +239,10 @@ ModelPath() {
 }
 
 CheckBundle() {
-    global FFMPEG, WHISPER
+    global FFMPEG, WHISPER, WHISPER_SERVER
     if !A_IsCompiled
         return
-    for path in [FFMPEG, WHISPER, ModelPath()] {
+    for path in [FFMPEG, WHISPER, WHISPER_SERVER, ModelPath()] {
         if !FileExist(path) {
             MsgBox("Extract the entire MicText ZIP before running MicText.exe.`n"
                 . "Keep the bin, models and icons folders beside the EXE.", "MicText", "Icon!")
@@ -825,6 +837,8 @@ StartRecording() {
         SetTrayRecording(true)
         ShowMeter()
         SetTimer(WatchRecording, 50)
+        ; The model loads while the user speaks.
+        StartServer()
     } finally {
         Critical(wasCritical)
     }
@@ -1053,24 +1067,211 @@ IsArtifact(text) {
     return ARTIFACTS.Has(StrLower(text))
 }
 
+; -- resident transcriber ----------------------------------------------------
+; A new whisper-cli per utterance reloads the model every time. One
+; whisper-server keeps it loaded, so a release pays for inference only. The
+; server binds 127.0.0.1, and every route sits under a random path made for
+; that run, so a web page or another account that finds the port gets a 404.
+
+StartServer() {
+    global serverProc, serverPid, serverPort, serverPath, serverModel, serverReady, WHISPER_SERVER, BIN_DIR
+    model := ModelPath()
+    if ServerAlive() && serverModel = model
+        return
+    StopServer()
+    if !FileExist(WHISPER_SERVER) || !(port := FreeLoopbackPort())
+        return
+    ; Greedy decoding (-bs 1 -bo 1): beam search took longer and was no more
+    ; accurate on the 80 synthetic clips measured.
+    path := SecretPath()
+    try Run('"' WHISPER_SERVER '" -m "' model '" --host 127.0.0.1 --port ' port ' --request-path ' path ' -bs 1 -bo 1 -nt', BIN_DIR, "Hide", &pid)
+    catch
+        return
+    ; PROCESS_TERMINATE | PROCESS_SET_QUOTA | SYNCHRONIZE
+    if !(proc := DllCall("OpenProcess", "uint", 0x100101, "int", 0, "uint", pid, "ptr")) {
+        try ProcessClose(pid)
+        return
+    }
+    EndWithApp(proc)
+    serverProc := proc, serverPid := pid, serverPort := port, serverPath := path, serverModel := model, serverReady := false
+}
+
+; 128 random bits from Windows' generator (RtlGenRandom), as a URL path.
+SecretPath() {
+    bytes := Buffer(16)
+    DllCall("advapi32\SystemFunction036", "ptr", bytes, "uint", 16)
+    path := "/"
+    loop 16
+        path .= Format("{:02x}", NumGet(bytes, A_Index - 1, "uchar"))
+    return path
+}
+
+ServerAlive() {
+    global serverProc
+    return serverProc && DllCall("WaitForSingleObject", "ptr", serverProc, "uint", 0) = 258 ; WAIT_TIMEOUT
+}
+
+StopServer() {
+    global serverProc, serverPid, serverReady
+    if !serverProc
+        return
+    DllCall("TerminateProcess", "ptr", serverProc, "uint", 0)
+    DllCall("CloseHandle", "ptr", serverProc)
+    serverProc := 0, serverPid := 0, serverReady := false
+}
+
+; Windows closes this job when MicText exits for any reason, a crash included,
+; and ends the server with it.
+EndWithApp(proc) {
+    static job := 0
+    if !job {
+        job := DllCall("CreateJobObject", "ptr", 0, "ptr", 0, "ptr")
+        info := Buffer(A_PtrSize = 8 ? 144 : 112, 0) ; JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        NumPut("uint", 0x2000, info, 16)             ; JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        DllCall("SetInformationJobObject", "ptr", job, "int", 9, "ptr", info, "uint", info.Size)
+    }
+    DllCall("AssignProcessToJobObject", "ptr", job, "ptr", proc)
+}
+
+; Ask Windows for an unused port on 127.0.0.1.
+FreeLoopbackPort() {
+    port := 0
+    DllCall("ws2_32\WSAStartup", "ushort", 0x0202, "ptr", Buffer(512))
+    sock := DllCall("ws2_32\socket", "int", 2, "int", 1, "int", 6, "ptr") ; AF_INET, SOCK_STREAM, TCP
+    addr := Buffer(16, 0)
+    NumPut("ushort", 2, addr)             ; AF_INET, port 0 = any
+    NumPut("uint", 0x0100007F, addr, 4)   ; 127.0.0.1
+    if !DllCall("ws2_32\bind", "ptr", sock, "ptr", addr, "int", 16)
+        && !DllCall("ws2_32\getsockname", "ptr", sock, "ptr", addr, "int*", 16)
+        port := DllCall("ws2_32\ntohs", "ushort", NumGet(addr, 2, "ushort"), "ushort")
+    DllCall("ws2_32\closesocket", "ptr", sock)
+    DllCall("ws2_32\WSACleanup")
+    return port
+}
+
+ServerRequest(method, path) {
+    global serverPort, serverPath
+    request := ComObject("WinHttp.WinHttpRequest.5.1")
+    request.SetProxy(1)           ; direct: no system proxy may carry this request
+    request.Option[6] := false    ; follow no redirect: the audio goes to 127.0.0.1 or nowhere
+    ; No receive timeout: inference on a long hold can outlast any fixed limit.
+    request.SetTimeouts(0, 2000, 30000, 0)
+    request.Open(method, "http://127.0.0.1:" serverPort serverPath path, true)
+    return request
+}
+
+; Send, then poll, so hotkeys and timers keep running as they did under RunWait.
+ServerResponse(request, body := "") {
+    request.Send(body)
+    while !request.WaitForResponse(0) {
+        if !ServerAlive()
+            throw Error("whisper-server stopped")
+        Sleep(10)
+    }
+    return request
+}
+
+; The model is loaded once the health check answers; a short first hold can
+; release before that.
+WaitForServer() {
+    global serverReady
+    deadline := A_TickCount + 10000
+    while !serverReady && ServerAlive() && A_TickCount < deadline {
+        try {
+            health := ServerResponse(ServerRequest("GET", "/health"))
+            serverReady := health.Status = 200 && InStr(health.ResponseText, '"ok"')
+        }
+        if !serverReady
+            Sleep(50)
+    }
+    return serverReady && ServerAlive()
+}
+
+ServerTranscribe(audio, prompt, ctx) {
+    if !WaitForServer()
+        throw Error("whisper-server is not running")
+    fields := Map("response_format", "text", "audio_ctx", ctx)
+    if (prompt != "")
+        fields["prompt"] := prompt
+    boundary := "mictext-" A_TickCount "-" Random(100000, 999999)
+    request := ServerRequest("POST", "/inference")
+    request.SetRequestHeader("Content-Type", "multipart/form-data; boundary=" boundary)
+    ServerResponse(request, MultipartBody(boundary, fields, audio))
+    if (request.Status != 200)
+        throw Error("whisper-server answered " request.Status)
+    return request.ResponseText
+}
+
+; multipart/form-data as the byte array WinHTTP sends unchanged.
+MultipartBody(boundary, fields, audio) {
+    head := ""
+    for name, value in fields
+        head .= "--" boundary '`r`nContent-Disposition: form-data; name="' name '"`r`n`r`n' value "`r`n"
+    head .= "--" boundary '`r`nContent-Disposition: form-data; name="file"; filename="audio.wav"`r`n'
+        . "Content-Type: audio/wav`r`n`r`n"
+    tail := "`r`n--" boundary "--`r`n"
+    headSize := StrPut(head, "UTF-8") - 1, tailSize := StrPut(tail, "UTF-8") - 1
+    body := ComObjArray(0x11, headSize + audio.Size + tailSize) ; VT_UI1
+    DllCall("oleaut32\SafeArrayAccessData", "ptr", body, "ptr*", &data := 0)
+    StrPut(head, data, headSize, "UTF-8")
+    DllCall("RtlMoveMemory", "ptr", data + headSize, "ptr", audio, "ptr", audio.Size)
+    StrPut(tail, data + headSize + audio.Size, tailSize, "UTF-8")
+    DllCall("oleaut32\SafeArrayUnaccessData", "ptr", body)
+    return body
+}
+
+; The one-shot path, for an install without whisper-server or a server that failed.
+CliTranscribe(audio, prompt, ctx) {
+    global WAV, OUT, WHISPER
+    file := FileOpen(WAV, "w")
+    file.RawWrite(audio)
+    file.Close()
+    promptArg := (prompt = "") ? "" : ' --prompt "' StrReplace(prompt, '"', "") '"'
+    code := RunWait(A_ComSpec ' /c ""' WHISPER '" -m "' ModelPath() '" -f "' WAV '" -nt -np -bs 1 -bo 1 -ac ' ctx promptArg ' > "' OUT '""', , "Hide")
+    if (code != 0)
+        throw Error("whisper-cli exited with " code)
+    return FileRead(OUT, "UTF-8")
+}
+
+; 16 kHz mono 16-bit WAV: the capture's raw samples behind a 44-byte header.
+WavFrom(pcm) {
+    audio := Buffer(44 + pcm.Size)
+    NumPut("uint", 0x46464952, "uint", 36 + pcm.Size, "uint", 0x45564157, ; "RIFF" size "WAVE"
+        "uint", 0x20746D66, "uint", 16, "ushort", 1, "ushort", 1,         ; "fmt " PCM, 1 channel
+        "uint", 16000, "uint", 32000, "ushort", 2, "ushort", 16,          ; rate, bytes/s, align, bits
+        "uint", 0x61746164, "uint", pcm.Size, audio)                      ; "data" size
+    DllCall("RtlMoveMemory", "ptr", audio.Ptr + 44, "ptr", pcm, "ptr", pcm.Size)
+    return audio
+}
+
+; Whisper encodes a 30 s window (1500 frames) however short the clip. Encoding
+; the clip's length alone is about 9x faster but repeated the sentence on 6 of
+; 48 short synthetic clips; from a 384-frame floor up none repeated. 50 frames
+; per second of audio, 32000 bytes per second of capture; 0 is the full window.
+AudioCtx(pcmBytes) {
+    global AUDIO_CTX_MIN
+    ctx := Max(AUDIO_CTX_MIN, Ceil(pcmBytes / 32000 * 50) + 64)
+    return ctx < 1500 ? ctx : 0
+}
+
+; Whisper separates segments with newlines. Typed, a newline is Enter.
+CleanTranscript(text) => Trim(RegExReplace(text, "\s*[\r\n]+\s*", " "), " `t")
+
 Transcribe() {
-    global lastText, lastWin, sinceHook, RAW, WAV, OUT, WHISPER, FFMPEG
-    if RunWait('"' FFMPEG '" -y -f s16le -ar 16000 -ac 1 -i "' RAW '" "' WAV '"', , "Hide") != 0 {
+    global lastText, lastWin, sinceHook, RAW
+    try {
+        audio := WavFrom(FileRead(RAW, "RAW"))
+        ctx := AudioCtx(audio.Size - 44)
+        prompt := PromptFrom(LoadTerms())
+        try text := ServerTranscribe(audio, prompt, ctx)
+        catch
+            text := CliTranscribe(audio, prompt, ctx)
+    } catch {
+        TrayTip("transcription failed", "MicText")
+        return
+    } finally
         Cleanup()
-        TrayTip("transcription failed", "MicText")
-        return
-    }
-    prompt := StrReplace(PromptFrom(LoadTerms()), '"', "")
-    promptArg := (prompt = "") ? "" : ' --prompt "' prompt '"'
-    code := RunWait(A_ComSpec ' /c ""' WHISPER '" -m "' ModelPath() '" -f "' WAV '" -nt -np' promptArg ' > "' OUT '""', , "Hide")
-    text := ""
-    if (code = 0)
-        try text := Trim(FileRead(OUT, "UTF-8"), " `t`r`n")
-    Cleanup()
-    if (code != 0) {
-        TrayTip("transcription failed", "MicText")
-        return
-    }
+    text := CleanTranscript(text)
     if (text = "" || IsArtifact(text))
         return
     fixed := ApplyTerms(text, LoadTerms())

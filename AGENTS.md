@@ -2,7 +2,7 @@
 
 On-device speech-to-text — audio never leaves the machine. Embeddable STT library for the web (`npm i mictext`: Whisper in a Web Worker, WebGPU → WASM) plus reference push-to-talk dictation clients for macOS and Windows running whisper.cpp locally. Open-source release (MIT) and the Windows client landed 2026-07-08; "push-to-type" is the planned UX direction, growing toward voice-assistant frontends.
 
-**Privacy is the product.** With defaults, no code path here POSTs audio or transcripts anywhere — only GETs model files (verified with full network logging, see `web/README.md`). Any change that sends audio or transcripts off-device is a design violation — flag it. Sole exception: the web library's explicit `slowDevice: 'server'` opt-in to a fallback URL the user configures.
+**Privacy is the product.** With defaults, no code path here sends audio or transcripts off the machine — the only network requests are GETs of model files (verified with full network logging, see `web/README.md`) and the Windows client's POST of audio to its own `whisper-server` on `127.0.0.1`. Any change that sends audio or transcripts off-device is a design violation — flag it. Sole exception: the web library's explicit `slowDevice: 'server'` opt-in to a fallback URL the user configures.
 
 ## Commands
 
@@ -57,4 +57,8 @@ Follow the standing commit/PR rules. Run built-in code review before merging any
 - `processing` owns audio until stop/transcription cleanup finishes. Neither a new hold, mic preview nor a cancel/settings callback may overwrite or delete its input.
 - Recovery tests inject delayed startup, omit key-up callbacks, crash capture, advance the inactivity deadline, and exercise cancellation with modifiers held and repeat key-downs. They control the key-state and audio-input adapters; process/UI cleanup runs normally. Do not make them depend on a background process retaining injected Windows key state. Update the adapters when changing their interfaces.
 - Anchor instrumentation replacements to the start of a function-definition line. A bare `TalkKeyHeld() {` replacement also changes `if !TalkKeyHeld() {`, causing a test to call the hardware adapter instead of its stub.
+- Transcription goes to one resident `whisper-server` child (model stays loaded; started on the first hold, restarted when the model changes or it dies). Keep all of these: it binds `127.0.0.1`; every route sits under a 128-bit random path made per run (`--request-path`), so nothing answers without it; requests use no proxy and follow no redirect; a Windows job object ends it when MicText exits or crashes; `whisper-cli` is the fallback when the server is missing or fails. `test/transcription.ps1` checks each.
+- `AudioCtx` sizes Whisper's encoder window to the clip with a 512-frame floor. Do not lower the floor without rerunning an accuracy sweep: below 384 frames short clips came back with the sentence repeated (6 of 48 synthetic clips at no floor).
+- Segments come back separated by newlines; `CleanTranscript` joins them, because a typed newline is Enter. AutoHotkey's regex does not match `\s*\R\s*` across them — use `[\r\n]`.
+- The capture, settings, transcription and package tests send keystrokes and activate a window: they fail on a locked desktop.
 - `test/package.ps1` runs the built EXE with an empty profile, paths containing spaces, and a Windows-only PATH. It includes the capture lifecycle and full synthetic transcription checks. No physical audio is saved by these automatic checks.
