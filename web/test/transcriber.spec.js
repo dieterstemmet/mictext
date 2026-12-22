@@ -134,7 +134,14 @@ describe('createTranscriber', () => {
     t.dispose()
     await loading
     expect(workers.length).toBe(0)
-    await t.load()
+    expect(t.state).toBe('idle') // nothing is loading any more
+    // With a newer load under way, the abandoned one must leave its state alone.
+    const abandoned = t.load()
+    t.dispose()
+    const current = t.load()
+    await abandoned
+    expect(t.state).toBe('loading-model')
+    await current
     expect(workers.length).toBe(1)
     expect(t.state).toBe('idle')
   }))
