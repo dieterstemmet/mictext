@@ -242,7 +242,10 @@ running the normal benchmark on success. Some adapters HANG instead of
 failing (the session compiles forever) — a 30-second stall detector treats
 any load/benchmark span with no worker messages as a crash and takes the
 same wasm retry; download progress messages re-arm it, so slow networks
-never false-trip, and long transcriptions are exempt. Only when the WASM retry also
+never false-trip, and long transcriptions are exempt. A WebGPU benchmark over
+`slowThresholdMs` takes the same retry: that first inference includes compiling
+the GPU's shaders. An adapter request that has not answered in 3 seconds counts
+as no adapter. Only when the WASM retry also
 fails does the device degrade to `unsupported`/`server`. A `'wasm'`-first
 attempt (no `navigator.gpu`) that fails still degrades immediately, since
 there's nothing left to retry.

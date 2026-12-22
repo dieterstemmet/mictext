@@ -66,6 +66,10 @@ RunTest() {
         Check(CleanTranscript(" One two.`n Three.`r`n") = "One two. Three.",
             "Segments must join into one line; got: " CleanTranscript(" One two.`n Three.`r`n"))
 
+        Check(IsTranscript(200, "text/html; charset=utf-8"), "A text answer is a transcript")
+        Check(!IsTranscript(200, "application/json") && !IsTranscript(400, "text/html; charset=utf-8"),
+            "A JSON or failed answer must never be typed")
+
         g := Gui(, "MicText transcription test")
         textbox := g.AddEdit("w500 h80")
         g.Show()
@@ -83,6 +87,12 @@ RunTest() {
         Check(StrLen(serverPath) = 33, "Each run needs its own 128-bit path; got " serverPath)
         for route in ["/health", "/inference", "/load", "/"]
             Check(Reachable("127.0.0.1", route) = 404, route " must not answer without the secret path; got " Reachable("127.0.0.1", route))
+        ; A server that never reports ready costs its wait once, not on every release.
+        realPath := serverPath, serverPath := "/absent", serverReady := false, serverStarted := A_TickCount - 60000
+        began := A_TickCount
+        Check(!WaitForServer() && A_TickCount - began < 2000,
+            "An unready server past its start-up wait must be given up on at once; took " (A_TickCount - began) " ms")
+        serverPath := realPath
         Dictate("second utterance")
         Check(serverPid = resident, "A second utterance must reuse the loaded server")
 

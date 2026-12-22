@@ -111,6 +111,59 @@ describe('createTranscriber', () => {
     expect(await loadedDevices()).toEqual(['wasm'])
   })
 
+  // An adapter request can hang, as model loads on some adapters do.
+  it('an adapter request that never answers loads on wasm after 3 seconds', async () => {
+    vi.useFakeTimers()
+    globalThis.navigator.gpu = { requestAdapter: () => new Promise(() => {}) }
+    try {
+      const devices = loadedDevices()
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(await devices).toEqual(['wasm'])
+    } finally {
+      delete globalThis.navigator.gpu
+      vi.useRealTimers()
+    }
+  })
+
+  // The element disposes on disconnect; a remount must not leave the first
+  // load's worker running beside the second's with its own copy of the model.
+  it('dispose() while the adapter request is pending starts no worker', withGpu(async () => {
+    const workers = []
+    const t = createTranscriber({ createWorker: () => { const w = fakeWorker(); workers.push(w); return w } })
+    const loading = t.load()
+    t.dispose()
+    await loading
+    expect(workers.length).toBe(0)
+    await t.load()
+    expect(workers.length).toBe(1)
+    expect(t.state).toBe('idle')
+  }))
+
+  // The benchmark is the GPU's first inference and includes compiling its
+  // shaders. A slow one must not hide the mic when wasm would have worked.
+  it('a webgpu benchmark over the threshold is judged again on wasm', withGpu(async () => {
+    const workers = []
+    const t = createTranscriber({
+      createWorker: () => {
+        const w = fakeWorker()
+        const post = w.postMessage
+        w.postMessage = (msg) => {
+          if (msg.type === 'load') w.device = msg.device
+          if (msg.type === 'transcribe' && w.device === 'webgpu') {
+            queueMicrotask(() => w.onmessage({ data: { type: 'result', text: '', elapsedMs: 6000 } }))
+          } else post(msg)
+        }
+        workers.push(w)
+        return w
+      },
+    })
+    await t.load()
+    expect(workers.map((w) => w.device)).toEqual(['webgpu', 'wasm'])
+    expect(workers[0].terminated).toBe(true)
+    expect(t.mode).toBe('device')
+    expect(t.state).toBe('idle')
+  }))
+
   it('webgpu present but broken -> retries wasm and succeeds', withGpu(async () => {
     const workers = []
     const t = createTranscriber({

@@ -51,6 +51,7 @@ serverPid := 0
 serverPort := 0
 serverPath := ""
 serverModel := ""
+serverStarted := 0
 serverReady := false
 AUDIO_CTX_MIN := 512
 
@@ -837,8 +838,9 @@ StartRecording() {
         SetTrayRecording(true)
         ShowMeter()
         SetTimer(WatchRecording, 50)
-        ; The model loads while the user speaks.
-        StartServer()
+        ; The model loads while the user speaks. Started from a timer so the
+        ; launch runs after this critical section, which is for capture alone.
+        SetTimer(StartServer, -1)
     } finally {
         Critical(wasCritical)
     }
@@ -1074,16 +1076,16 @@ IsArtifact(text) {
 ; that run, so a web page or another account that finds the port gets a 404.
 
 StartServer() {
-    global serverProc, serverPid, serverPort, serverPath, serverModel, serverReady, WHISPER_SERVER, BIN_DIR
+    global serverProc, serverPid, serverPort, serverPath, serverModel, serverStarted, serverReady
+    global WHISPER_SERVER, BIN_DIR
     model := ModelPath()
     if ServerAlive() && serverModel = model
         return
     StopServer()
-    if !FileExist(WHISPER_SERVER) || !(port := FreeLoopbackPort())
+    if !FileExist(WHISPER_SERVER) || !(port := FreeLoopbackPort()) || !(path := SecretPath())
         return
     ; Greedy decoding (-bs 1 -bo 1): beam search took longer and was no more
     ; accurate on the 80 synthetic clips measured.
-    path := SecretPath()
     try Run('"' WHISPER_SERVER '" -m "' model '" --host 127.0.0.1 --port ' port ' --request-path ' path ' -bs 1 -bo 1 -nt', BIN_DIR, "Hide", &pid)
     catch
         return
@@ -1093,13 +1095,16 @@ StartServer() {
         return
     }
     EndWithApp(proc)
-    serverProc := proc, serverPid := pid, serverPort := port, serverPath := path, serverModel := model, serverReady := false
+    serverProc := proc, serverPid := pid, serverPort := port, serverPath := path, serverModel := model
+    serverStarted := A_TickCount, serverReady := false
 }
 
 ; 128 random bits from Windows' generator (RtlGenRandom), as a URL path.
+; Empty when the generator fails: no server starts on a guessable path.
 SecretPath() {
-    bytes := Buffer(16)
-    DllCall("advapi32\SystemFunction036", "ptr", bytes, "uint", 16)
+    bytes := Buffer(16, 0)
+    if !DllCall("advapi32\SystemFunction036", "ptr", bytes, "uint", 16)
+        return ""
     path := "/"
     loop 16
         path .= Format("{:02x}", NumGet(bytes, A_Index - 1, "uchar"))
@@ -1172,17 +1177,18 @@ ServerResponse(request, body := "") {
 }
 
 ; The model is loaded once the health check answers; a short first hold can
-; release before that.
+; release before that. The wait is counted from the server's start, so a
+; server that never reports ready costs 10 s once, then one check per release.
 WaitForServer() {
-    global serverReady
-    deadline := A_TickCount + 10000
-    while !serverReady && ServerAlive() && A_TickCount < deadline {
+    global serverReady, serverStarted
+    while !serverReady && ServerAlive() {
         try {
             health := ServerResponse(ServerRequest("GET", "/health"))
             serverReady := health.Status = 200 && InStr(health.ResponseText, '"ok"')
         }
-        if !serverReady
-            Sleep(50)
+        if serverReady || A_TickCount - serverStarted > 10000
+            break
+        Sleep(50)
     }
     return serverReady && ServerAlive()
 }
@@ -1197,10 +1203,14 @@ ServerTranscribe(audio, prompt, ctx) {
     request := ServerRequest("POST", "/inference")
     request.SetRequestHeader("Content-Type", "multipart/form-data; boundary=" boundary)
     ServerResponse(request, MultipartBody(boundary, fields, audio))
-    if (request.Status != 200)
-        throw Error("whisper-server answered " request.Status)
+    if !IsTranscript(request.Status, request.GetResponseHeader("Content-Type"))
+        throw Error("whisper-server answered " request.Status ": " request.ResponseText)
     return request.ResponseText
 }
+
+; The server reports some failures as JSON under status 200. Typed, that
+; would put an error object in the user's document.
+IsTranscript(status, contentType) => status = 200 && InStr(contentType, "text/") = 1
 
 ; multipart/form-data as the byte array WinHTTP sends unchanged.
 MultipartBody(boundary, fields, audio) {
@@ -1246,8 +1256,9 @@ WavFrom(pcm) {
 
 ; Whisper encodes a 30 s window (1500 frames) however short the clip. Encoding
 ; the clip's length alone is about 9x faster but repeated the sentence on 6 of
-; 48 short synthetic clips; from a 384-frame floor up none repeated. 50 frames
-; per second of audio, 32000 bytes per second of capture; 0 is the full window.
+; 48 short synthetic clips. None repeated from 384 frames up; the floor here is
+; 512 (AUDIO_CTX_MIN) for margin. 50 frames per second of audio, 32000 bytes
+; per second of capture; 0 is the full window.
 AudioCtx(pcmBytes) {
     global AUDIO_CTX_MIN
     ctx := Max(AUDIO_CTX_MIN, Ceil(pcmBytes / 32000 * 50) + 64)
