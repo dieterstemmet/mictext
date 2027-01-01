@@ -67,16 +67,16 @@ const { text } = await t.transcribeBlob(audioBlob)
 curl -fsSL https://raw.githubusercontent.com/dieterstemmet/mictext/master/mac/install.sh | bash
 ```
 
-**Windows** — one line in PowerShell (then hold Right Ctrl and speak):
+**Windows 10/11 x64** — [Download the portable Windows app](https://github.com/dieterstemmet/mictext/releases/latest/download/MicText-Windows-x64.zip).
+Extract the whole ZIP and run **MicText.exe**. Choose a microphone, save,
+then hold Right Ctrl to dictate. The English model and tools are included.
+The executable is unsigned. [Setup and build instructions](win/README.md#portable-windows-app).
+
+To install the AutoHotkey script instead, run this in PowerShell.
 
 ```powershell
 irm https://raw.githubusercontent.com/dieterstemmet/mictext/master/win/install.ps1 | iex
 ```
-
-Prefer an executable? Build the [portable Windows app](win/README.md#portable-windows-app)
-with `powershell -NoProfile -ExecutionPolicy Bypass -File win\build.ps1`.
-Extract its ZIP and run **MicText.exe** — the tools and English model are
-included, so no separate installs are needed on the PC running it.
 
 Configure mic, hotkey, and model from the tray **Settings...** menu, or `win\config.ps1` from a clone.
 

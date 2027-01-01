@@ -9,7 +9,7 @@ Hold Right Ctrl anywhere, speak, then release — your words appear typed at the
 The portable package runs on **Windows 10/11 x64** without installing
 AutoHotkey, ffmpeg, a Microsoft runtime, or a model:
 
-1. Extract the entire `MicText-Windows-x64.zip` to a permanent folder.
+1. [Download MicText-Windows-x64.zip](https://github.com/dieterstemmet/mictext/releases/latest/download/MicText-Windows-x64.zip) and extract the entire ZIP to a permanent folder.
 2. Double-click **MicText.exe**, keeping its `bin`, `models`, and `icons` folders beside it.
 3. On first launch, select a microphone, use **Test mic**, then **Save**.
 4. Hold **Right Ctrl** in a text field, speak, and release to type.

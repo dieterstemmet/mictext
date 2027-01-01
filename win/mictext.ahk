@@ -3,7 +3,7 @@
 ;@Ahk2Exe-SetName MicText
 ;@Ahk2Exe-SetDescription MicText offline dictation
 ;@Ahk2Exe-SetCompanyName MicText contributors
-;@Ahk2Exe-SetVersion 0.2.0.0
+;@Ahk2Exe-SetVersion 0.3.0.0
 ; MicText: hold hotkey, speak, release -> text typed at the cursor.
 ; Fully on-device: ffmpeg records, whisper.cpp transcribes, nothing leaves the PC.
 ; whisper-server keeps the model loaded and listens on 127.0.0.1 only.
