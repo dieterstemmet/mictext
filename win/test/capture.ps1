@@ -48,6 +48,7 @@ WaitIdle(context) {
 }
 Transcribe() {
     global recPid, transcribeChecks, failTranscribe, RAW, testingMic, testStatus
+    Check(FileExist(RAW) && FileGetSize(RAW) > 0, "Transcription must start with captured audio")
     CancelCapture() ; Settings/reload may arrive while the transcriber owns its input.
     Check(FileExist(RAW), "Cancel/settings callbacks must not delete audio during transcription")
     panel := Gui()
@@ -180,7 +181,11 @@ RunTests() {
         for failTranscribe in [false, true] {
             PressTalk("F13")
             StartRecording()
-            Sleep(400)
+            ; Exercise ownership only once FFmpeg has produced audio.
+            deadline := A_TickCount + 10000
+            while recPid && A_TickCount < deadline && !(capturing && FileExist(RAW) && FileGetSize(RAW) >= 3200)
+                Sleep(10)
+            Check(recPid && capturing, "Synthetic tone must reach the capture meter")
             SPEECH_FRAMES := 0
             try StopRecording()
             catch as e {

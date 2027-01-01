@@ -126,6 +126,11 @@ Dictate(label, killServer := false) {
     ; StartRecording uses the real command, with just its input replaced.
     StartRecording()
     Check(recPid, label ": capture must start; settings=" (!!settingsGui) "; processing=" processing "; blocked=" cancelledHold)
+    ; Measure the short clip from the first level frame, excluding FFmpeg startup.
+    deadline := A_TickCount + 10000
+    while recPid && !capturing && A_TickCount < deadline
+        Sleep(10)
+    Check(recPid && capturing, label ": synthetic speech must reach the capture meter")
     Sleep(2000)
     Check(FileExist(RAW) && FileGetSize(RAW) > 16000,
         label ": short recording must reach disk before ffmpeg is terminated; capture=" recPid

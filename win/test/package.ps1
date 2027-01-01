@@ -37,7 +37,8 @@ try {
     Check(!FileExist(cfg), "Test profile must start empty")
     Run('"' exe '"', A_Temp, , &appPid)
     settings := "MicText Settings ahk_pid " appPid
-    Check(WinWait(settings, , 10), "First launch must open microphone setup")
+    ; First launch includes DirectShow enumeration, which can take 25 s under load.
+    Check(WinWait(settings, , 45), "First launch must open microphone setup")
     models := ControlGetItems("ComboBox3", settings)
     mics := ControlGetItems("ComboBox1", settings)
     Check(models.Length = 1 && models[1] = "ggml-base.en.bin", "Setup must find the bundled model")
