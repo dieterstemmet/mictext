@@ -43,10 +43,11 @@ All three clients share the same behaviour, tuned per platform:
 
 ## Zero-upload guarantee
 
-With the default configuration, no code path in this repo POSTs your audio
-anywhere. The web library only GETs model files (verified end-to-end with
-full network logging — see [`web/README.md`](web/README.md)); the desktop
-clients work with Wi-Fi off. The single exception is the web library's
+With the default configuration, no code path in this repo sends your audio
+off your machine. The web library only GETs model files (verified end-to-end
+with full network logging — see [`web/README.md`](web/README.md)); the desktop
+clients work with Wi-Fi off. The Windows client hands audio to its own
+`whisper-server` process over `127.0.0.1`, which no other machine can reach. The single exception is the web library's
 `slowDevice: 'server'` opt-in, which sends audio to a fallback URL **you**
 configure — typically your own `server/` deployment.
 
@@ -66,7 +67,12 @@ const { text } = await t.transcribeBlob(audioBlob)
 curl -fsSL https://raw.githubusercontent.com/dieterstemmet/mictext/master/mac/install.sh | bash
 ```
 
-**Windows** — one line in PowerShell (then hold Right Ctrl and speak):
+**Windows 10/11 x64** — [Download the portable Windows app](https://github.com/dieterstemmet/mictext/releases/latest/download/MicText-Windows-x64.zip).
+Extract the whole ZIP and run **MicText.exe**. Choose a microphone, save,
+then hold Right Ctrl to dictate. The English model and tools are included.
+The executable is unsigned. [Setup and build instructions](win/README.md#portable-windows-app).
+
+To install the AutoHotkey script instead, run this in PowerShell.
 
 ```powershell
 irm https://raw.githubusercontent.com/dieterstemmet/mictext/master/win/install.ps1 | iex

@@ -1,7 +1,12 @@
 ﻿#Requires AutoHotkey v2.0
 #SingleInstance Force
+;@Ahk2Exe-SetName MicText
+;@Ahk2Exe-SetDescription MicText offline dictation
+;@Ahk2Exe-SetCompanyName MicText contributors
+;@Ahk2Exe-SetVersion 0.3.0.0
 ; MicText: hold hotkey, speak, release -> text typed at the cursor.
 ; Fully on-device: ffmpeg records, whisper.cpp transcribes, nothing leaves the PC.
+; whisper-server keeps the model loaded and listens on 127.0.0.1 only.
 ; Config: %USERPROFILE%\.mictext\config.ini  (tray icon -> Settings...)
 ; Tray: brand icons (idle / recording). Waveform: iOS-style rounded pill (GDI+).
 
@@ -9,10 +14,14 @@
 BASE      := EnvGet("USERPROFILE") "\.mictext"
 CFG_FILE  := BASE "\config.ini"
 MIC_FILE  := BASE "\mic.txt"             ; legacy one-liner; migrated into config.ini
-BIN_DIR   := BASE "\bin"
-MODEL_DIR := BASE "\models"
-ICON_DIR  := BASE "\icons"
+; Compiled apps carry their tools/model beside the EXE; personal data stays in BASE.
+APP_DIR   := A_IsCompiled ? A_ScriptDir : BASE
+BIN_DIR   := APP_DIR "\bin"
+MODEL_DIR := APP_DIR "\models"
+ICON_DIR  := APP_DIR "\icons"
+FFMPEG    := A_IsCompiled ? BIN_DIR "\ffmpeg.exe" : "ffmpeg"
 WHISPER   := BIN_DIR "\whisper-cli.exe"
+WHISPER_SERVER := BIN_DIR "\whisper-server.exe"
 ICON_IDLE := ICON_DIR "\mictext.ico"
 ICON_REC  := ICON_DIR "\mictext-rec.ico"
 
@@ -35,7 +44,21 @@ cfgMinMs  := 300
 SPEECH_DB     := 12
 SPEECH_FRAMES := 10
 
+; Resident transcriber. serverProc is an open process handle: while it is held
+; Windows cannot give the server's PID to another process.
+serverProc := 0
+serverPid := 0
+serverPort := 0
+serverPath := ""
+serverModel := ""
+serverStarted := 0
+serverReady := false
+AUDIO_CTX_MIN := 512
+
 recPid := 0
+processing := false ; owns the audio files until stop/transcription has finished
+cancelledHold := false ; suppress repeating talk-key downs until release
+lastAudioAt := 0
 downAt := 0
 settingsGui := 0
 boundHotkey := ""
@@ -78,23 +101,26 @@ hiSeen := ""
 ResolveIcons()
 Gdip_Startup()
 LoadConfig()
+CheckBundle()
 BuildTray()
 SetTrayRecording(false)
 ApplyHotkey()
 UpdateIconTip()
 Hotkey("!+f", (*) => FixLast())
+BindCancelHotkey()
 OnExit(MicTextExit)
+if A_IsCompiled && cfgMic = ""
+    SetTimer(OpenSettings, -100)
 
 ; =============================================================================
 ; Icons / tray chrome
 ; =============================================================================
 
 ResolveIcons() {
-    ; Prefer installed icons under ~/.mictext/icons; fall back to script-adjacent
-    ; (repo win/ or win/icons/) so running from source still brands the tray.
-    global ICON_IDLE, ICON_REC, ICON_DIR, BASE
+    ; Prefer this app's icons; source runs also fall back to the repo's icons.
+    global ICON_IDLE, ICON_REC, ICON_DIR
     candidates := [
-        BASE "\icons",
+        ICON_DIR,
         A_ScriptDir "\icons",
         A_ScriptDir
     ]
@@ -123,7 +149,7 @@ SetTrayRecording(on) {
 ; =============================================================================
 
 LoadConfig() {
-    global cfgMic, cfgHotkey, cfgModel, cfgMinMs, CFG_FILE, MIC_FILE, MODEL_DIR
+    global cfgMic, cfgHotkey, cfgModel, cfgMinMs, CFG_FILE, MIC_FILE
     EnsureConfigFile()
     cfgMic    := IniRead(CFG_FILE, "MicText", "mic", "")
     cfgHotkey := IniRead(CFG_FILE, "MicText", "hotkey", "RCtrl")
@@ -138,8 +164,7 @@ LoadConfig() {
         if (cfgMic != "")
             SaveConfig()
     }
-    modelPath := MODEL_DIR "\" cfgModel
-    if !FileExist(modelPath) {
+    if !FileExist(ModelPath()) {
         for f in ListModels() {
             cfgModel := f
             break
@@ -176,18 +201,26 @@ SaveConfig() {
 }
 
 ListModels() {
-    global MODEL_DIR
-    out := []
-    loop files MODEL_DIR "\*.bin"
-        out.Push(A_LoopFileName)
+    global MODEL_DIR, BASE
+    out := [], seen := Map()
+    for dir in [MODEL_DIR, BASE "\models"] {
+        loop files dir "\*.bin" {
+            key := StrLower(A_LoopFileName)
+            if !seen.Has(key) {
+                out.Push(A_LoopFileName)
+                seen[key] := true
+            }
+        }
+    }
     return out
 }
 
 ListMics() {
+    global FFMPEG
     out := []
     tmp := A_Temp "\mictext-devices.txt"
     try FileDelete(tmp)
-    RunWait(A_ComSpec ' /c ffmpeg -hide_banner -list_devices true -f dshow -i dummy 2> "' tmp '"', , "Hide")
+    RunWait(A_ComSpec ' /c ""' FFMPEG '" -hide_banner -list_devices true -f dshow -i dummy 2> "' tmp '""', , "Hide")
     text := ""
     try text := FileRead(tmp)
     try FileDelete(tmp)
@@ -199,8 +232,24 @@ ListMics() {
 }
 
 ModelPath() {
-    global MODEL_DIR, cfgModel
+    global MODEL_DIR, BASE, cfgModel
+    personal := BASE "\models\" cfgModel
+    if FileExist(personal)
+        return personal
     return MODEL_DIR "\" cfgModel
+}
+
+CheckBundle() {
+    global FFMPEG, WHISPER, WHISPER_SERVER
+    if !A_IsCompiled
+        return
+    for path in [FFMPEG, WHISPER, WHISPER_SERVER, ModelPath()] {
+        if !FileExist(path) {
+            MsgBox("Extract the entire MicText ZIP before running MicText.exe.`n"
+                . "Keep the bin, models and icons folders beside the EXE.", "MicText", "Icon!")
+            ExitApp(1)
+        }
+    }
 }
 
 UpdateIconTip() {
@@ -219,6 +268,7 @@ BuildTray() {
     global BASE
     A_TrayMenu.Delete()
     A_TrayMenu.Add("Settings...", (*) => OpenSettings())
+    A_TrayMenu.Add("Cancel recording", (*) => CancelCapture())
     A_TrayMenu.Add("Reload config", (*) => ReloadAll())
     A_TrayMenu.Add("Open config folder", (*) => Run('explorer.exe "' BASE '"'))
     A_TrayMenu.Add()
@@ -255,6 +305,17 @@ ApplyHotkey() {
             Hotkey("~*RCtrl up", (*) => StopRecording(), "On")
         }
     }
+}
+
+IsDictating(*) {
+    global recPid, testingMic, cfgHotkey
+    return recPid && !testingMic && GetKeyVK(cfgHotkey) != 0x1B
+}
+
+BindCancelHotkey() {
+    HotIf(IsDictating)
+    Hotkey("*Esc", (*) => CancelCapture(), "On")
+    HotIf()
 }
 
 ; =============================================================================
@@ -296,7 +357,7 @@ OpenSettings() {
     SelectOrInsert(ddHot, cfgHotkey, hotkeys)
     g.AddText("x+10 yp+4 c666666", "AHK key name (e.g. RCtrl)")
 
-    g.AddText("xm w420", "Whisper model (from ~/.mictext/models)")
+    g.AddText("xm w420", "Whisper model")
     ddModel := g.AddDropDownList("xm w420 r6", models)
     SelectOrInsert(ddModel, cfgModel, models)
 
@@ -381,6 +442,11 @@ SaveSettingsFromGui(ddMic, ddHot, ddModel, edMin) {
 
 ; Preview shares the capture slot with dictation, but writes only level metadata.
 ; No audio is saved or transcribed while testing.
+CaptureInput(mic) {
+    ; DirectShow's device default can buffer roughly half a second before delivery.
+    return '-f dshow -audio_buffer_size 50 -i audio="' mic '"'
+}
+
 CaptureLevelFilter() {
     global RMS
     ; Quote the filename for the filtergraph parser so the escaped drive colon
@@ -392,7 +458,12 @@ CaptureLevelFilter() {
 }
 
 ToggleMicTest(ddMic) {
-    global testingMic, recPid, RMS, testSeen, testStarted, testStatus, testButton
+    global testingMic, recPid, RMS, testSeen, testStarted, testStatus, testButton, FFMPEG
+    global processing
+    if processing {
+        testStatus.Text := "Finishing transcription. Test the mic after the text appears."
+        return
+    }
     if testingMic {
         StopMicTest()
         return
@@ -405,7 +476,7 @@ ToggleMicTest(ddMic) {
     testSeen := 0
     testStarted := A_TickCount
     af := CaptureLevelFilter()
-    try Run('ffmpeg -hide_banner -f dshow -i audio="' ddMic.Text '" -ar 16000 -ac 1 -af "' af '" -f null -', , "Hide", &recPid)
+    try Run('"' FFMPEG '" -hide_banner ' CaptureInput(ddMic.Text) ' -ar 16000 -ac 1 -af "' af '" -f null -', , "Hide", &recPid)
     catch as e {
         recPid := 0
         testStatus.Text := "Could not start microphone: " e.Message
@@ -456,30 +527,42 @@ StopMicTest() {
     if !testingMic
         return
     testingMic := false
-    CancelCapture()
+    CancelCapture(false)
     testLevel.Value := 0
     testButton.Text := "Test mic"
     testStatus.Text := "Test stopped. Select a mic and click Test mic to listen again."
 }
 
-CancelCapture() {
-    global recPid, capturing, RAW, testingMic
+CancelCapture(blockHold := true) {
+    global recPid, capturing, RAW, testingMic, processing, cancelledHold
+    if processing
+        return ; The transcriber still owns RAW/WAV; stopping capture cannot delete them.
+    SetTimer(WatchRecording, 0)
     if testingMic {
         StopMicTest()
         return
     }
-    if recPid {
-        pid := recPid
-        recPid := 0
-        try {
-            ProcessClose(pid)
-            ProcessWaitClose(pid, 2)
+    processing := true
+    try {
+        if recPid {
+            if blockHold
+                cancelledHold := true
+            pid := recPid
+            recPid := 0
+            try {
+                ProcessClose(pid)
+                ProcessWaitClose(pid, 2)
+            }
         }
+        capturing := false
+        HideMeter()
+        SetTrayRecording(false)
+        try FileDelete(RAW)
+    } finally {
+        processing := false
+        if cancelledHold
+            SetTimer(WatchRecording, 50)
     }
-    capturing := false
-    HideMeter()
-    SetTrayRecording(false)
-    try FileDelete(RAW)
 }
 
 ; =============================================================================
@@ -509,6 +592,7 @@ Gdip_Shutdown() {
 
 MicTextExit(*) {
     CancelCapture()
+    Cleanup()
     HideMeter()
     Gdip_Shutdown()
 }
@@ -680,12 +764,13 @@ PushLevel(db) {
 }
 
 UpdateMeter() {
-    global meterLevels, latest, env, rmsSeen, RMS, capturing
+    global meterLevels, latest, env, rmsSeen, RMS, capturing, lastAudioAt
     try {
         lines := StrSplit(FileRead(RMS), "`n", "`r")
         while (rmsSeen < lines.Length) {
             rmsSeen++
             if (p := InStr(lines[rmsSeen], "RMS_level=")) {
+                lastAudioAt := A_TickCount
                 ; ffmpeg writes nothing before the device opens, so the FIRST
                 ; RMS line is the first captured sample: warming ends here.
                 if (!capturing) {
@@ -719,60 +804,120 @@ HideMeter() {
 ; =============================================================================
 
 StartRecording() {
-    global recPid, downAt, cfgMic, RAW, RMS, capturing, settingsGui
-    if recPid || settingsGui
+    global recPid, downAt, cfgMic, RAW, RMS, capturing, settingsGui, FFMPEG
+    global processing, lastAudioAt, cancelledHold
+    ; A release may arrive while the process/UI are being created. Queue it until
+    ; both exist; only this short setup is critical, never recording or inference.
+    wasCritical := A_IsCritical
+    Critical("On")
+    try {
+        if recPid || settingsGui || processing || cancelledHold
+            return
+        if (cfgMic = "") {
+            TrayTip("No mic configured — open Settings from the tray icon", "MicText")
+            return
+        }
+        if !FileExist(ModelPath()) {
+            TrayTip("Model missing: " ModelPath(), "MicText")
+            return
+        }
+        downAt := A_TickCount
+        lastAudioAt := downAt
+        try FileDelete(RAW)
+        try FileDelete(RMS)
+        af := CaptureLevelFilter()
+        ; Flush every packet so release cannot discard buffered short utterances.
+        try Run('"' FFMPEG '" -y ' CaptureInput(cfgMic) ' -ar 16000 -ac 1 -af "' af '" -flush_packets 1 -f s16le "' RAW '"', , "Hide", &recPid)
+        catch as e {
+            recPid := 0
+            TrayTip("Could not start microphone: " e.Message, "MicText")
+            return
+        }
+        capturing := false
+        A_IconTip := "MicText (warming up...)"
+        SetTrayRecording(true)
+        ShowMeter()
+        SetTimer(WatchRecording, 50)
+        ; The model loads while the user speaks. Started from a timer so the
+        ; launch runs after this critical section, which is for capture alone.
+        SetTimer(StartServer, -1)
+    } finally {
+        Critical(wasCritical)
+    }
+}
+
+TalkKeyHeld() {
+    global boundHotkey, cfgHotkey
+    vk := GetKeyVK(boundHotkey != "" ? boundHotkey : cfgHotkey)
+    return !vk || (DllCall("GetAsyncKeyState", "int", vk, "short") & 0x8000)
+}
+
+WatchRecording() {
+    global recPid, testingMic, lastAudioAt, cancelledHold
+    if testingMic
         return
-    if (cfgMic = "") {
-        TrayTip("No mic configured — open Settings from the tray icon", "MicText")
+    if !recPid {
+        if !cancelledHold || !TalkKeyHeld() {
+            cancelledHold := false
+            SetTimer(WatchRecording, 0)
+        }
         return
     }
-    if !FileExist(ModelPath()) {
-        TrayTip("Model missing: " ModelPath(), "MicText")
+    if !ProcessExist(recPid) {
+        CancelCapture()
+        TrayTip("Microphone stopped. Check the selected mic in Settings.", "MicText")
         return
     }
-    downAt := A_TickCount
-    try FileDelete(RAW)
-    try FileDelete(RMS)
-    af := CaptureLevelFilter()
-    ; StopRecording terminates ffmpeg: flush each packet so short utterances
-    ; are already on disk instead of lost in ffmpeg's output buffer.
-    try Run('ffmpeg -y -f dshow -i audio="' cfgMic '" -ar 16000 -ac 1 -af "' af '" -flush_packets 1 -f s16le "' RAW '"', , "Hide", &recPid)
-    catch as e {
-        recPid := 0
-        TrayTip("Could not start microphone: " e.Message, "MicText")
+    ; Check Windows directly: a lost hook callback must not leave the mic open.
+    if !TalkKeyHeld() {
+        StopRecording()
         return
     }
-    capturing := false
-    A_IconTip := "MicText (warming up...)"
-    SetTrayRecording(true)
-    ShowMeter()
+    if (A_TickCount - lastAudioAt > 10000) {
+        CancelCapture()
+        TrayTip("No audio received. Check the mic or select another input in Settings.", "MicText")
+    }
 }
 
 StopRecording() {
     global recPid, downAt, cfgMinMs, RAW, speechFrames, SPEECH_FRAMES, testingMic
-    if !recPid || testingMic
+    global processing, capturing, cancelledHold
+    cancelledHold := false
+    if !recPid || testingMic {
+        SetTimer(WatchRecording, 0)
         return
-    pid := recPid
-    recPid := 0
-    cancelled := (A_TickCount - downAt) < cfgMinMs
-    failed := !ProcessExist(pid)
+    }
+    processing := true
+    SetTimer(WatchRecording, 0)
     try {
-        ProcessClose(pid)
-        ProcessWaitClose(pid, 2)
+        pid := recPid
+        recPid := 0
+        cancelled := (A_TickCount - downAt) < cfgMinMs
+        failed := !ProcessExist(pid)
+        try {
+            ProcessClose(pid)
+            ProcessWaitClose(pid, 2)
+        }
+        ; Drain the last level frames before the meter and metadata are removed.
+        UpdateMeter()
+        quiet := speechFrames < SPEECH_FRAMES
+        HideMeter()
+        SetTrayRecording(false)
+        if failed
+            TrayTip("Microphone stopped. Check the selected mic in Settings.", "MicText")
+        if (failed || cancelled || quiet) {
+            try FileDelete(RAW)
+            return
+        }
+        A_IconTip := "MicText (transcribing...)"
+        Transcribe()
+    } finally {
+        capturing := false
+        try HideMeter()
+        try SetTrayRecording(false)
+        Cleanup()
+        processing := false
     }
-    ; One last tail before the meter tears down: the 70ms timer may not have
-    ; consumed the final RMS lines, and they count toward the gate.
-    UpdateMeter()
-    quiet := speechFrames < SPEECH_FRAMES
-    HideMeter()
-    SetTrayRecording(false)
-    if failed
-        TrayTip("Microphone stopped. Check the selected mic in Settings.", "MicText")
-    if (failed || cancelled || quiet) {   ; held but said nothing = silent no-op
-        try FileDelete(RAW)
-        return
-    }
-    Transcribe()
 }
 
 ; --- learned vocabulary functions (hand-port of web/src/terms.js) -------------
@@ -924,24 +1069,238 @@ IsArtifact(text) {
     return ARTIFACTS.Has(StrLower(text))
 }
 
+; -- resident transcriber ----------------------------------------------------
+; A new whisper-cli per utterance reloads the model every time. One
+; whisper-server keeps it loaded, so a release pays for inference only. The
+; server binds 127.0.0.1 on a port it picks itself, and every route sits under
+; a random path made for that run, so a web page or another account that
+; finds the port gets a 404.
+
+StartServer() {
+    global serverProc, serverPid, serverPort, serverPath, serverModel, serverStarted, serverReady
+    global WHISPER_SERVER, BIN_DIR
+    model := ModelPath()
+    if ServerAlive() && serverModel = model
+        return
+    StopServer()
+    if !FileExist(WHISPER_SERVER) || !(path := SecretPath())
+        return
+    ; Greedy decoding (-bs 1 -bo 1): beam search took longer and was no more
+    ; accurate on the 80 synthetic clips measured.
+    ; --port 0: the server binds a free port itself, read back in WaitForServer.
+    ; A port chosen here would be free for another process to take first.
+    try Run('"' WHISPER_SERVER '" -m "' model '" --host 127.0.0.1 --port 0 --request-path ' path ' -bs 1 -bo 1 -nt', BIN_DIR, "Hide", &pid)
+    catch
+        return
+    ; PROCESS_TERMINATE | PROCESS_SET_QUOTA | SYNCHRONIZE
+    if !(proc := DllCall("OpenProcess", "uint", 0x100101, "int", 0, "uint", pid, "ptr")) {
+        try ProcessClose(pid)
+        return
+    }
+    serverProc := proc, serverPid := pid, serverPort := 0, serverPath := path, serverModel := model
+    serverStarted := A_TickCount, serverReady := false
+    ; A server that would outlive MicText is not used.
+    if !EndWithApp(proc)
+        StopServer()
+}
+
+; 128 random bits from Windows' generator (RtlGenRandom), as a URL path.
+; Empty when the generator fails: no server starts on a guessable path.
+SecretPath() {
+    bytes := Buffer(16, 0)
+    if !DllCall("advapi32\SystemFunction036", "ptr", bytes, "uint", 16)
+        return ""
+    path := "/"
+    loop 16
+        path .= Format("{:02x}", NumGet(bytes, A_Index - 1, "uchar"))
+    return path
+}
+
+ServerAlive() {
+    global serverProc
+    return serverProc && DllCall("WaitForSingleObject", "ptr", serverProc, "uint", 0) = 258 ; WAIT_TIMEOUT
+}
+
+StopServer() {
+    global serverProc, serverPid, serverReady
+    if !serverProc
+        return
+    DllCall("TerminateProcess", "ptr", serverProc, "uint", 0)
+    DllCall("CloseHandle", "ptr", serverProc)
+    serverProc := 0, serverPid := 0, serverReady := false
+}
+
+; Windows closes this job when MicText exits for any reason, a crash included,
+; and ends the server with it. False when the process could not be put in it.
+EndWithApp(proc) {
+    static job := 0
+    if !job {
+        made := DllCall("CreateJobObject", "ptr", 0, "ptr", 0, "ptr")
+        info := Buffer(A_PtrSize = 8 ? 144 : 112, 0) ; JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        NumPut("uint", 0x2000, info, 16)             ; JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if !made || !DllCall("SetInformationJobObject", "ptr", made, "int", 9, "ptr", info, "uint", info.Size)
+            return false
+        job := made
+    }
+    return DllCall("AssignProcessToJobObject", "ptr", job, "ptr", proc) != 0
+}
+
+; The loopback port a process listens on, from Windows' table of listeners by
+; owner. 0 until it listens.
+ListeningPort(pid) {
+    table := Buffer(65536)
+    ; AF_INET, TCP_TABLE_OWNER_PID_LISTENER
+    if DllCall("iphlpapi\GetExtendedTcpTable", "ptr", table, "uint*", table.Size, "int", 0, "uint", 2, "int", 3, "uint", 0)
+        return 0
+    loop NumGet(table, 0, "uint") {
+        row := 4 + (A_Index - 1) * 24 ; MIB_TCPROW_OWNER_PID: state, local address, local port, remote address, remote port, pid
+        if (NumGet(table, row + 20, "uint") = pid && NumGet(table, row + 4, "uint") = 0x0100007F) {
+            port := NumGet(table, row + 8, "uint") ; network byte order
+            return ((port & 0xFF) << 8) | ((port >> 8) & 0xFF)
+        }
+    }
+    return 0
+}
+
+ServerRequest(method, path) {
+    global serverPort, serverPath
+    request := ComObject("WinHttp.WinHttpRequest.5.1")
+    request.SetProxy(1)           ; direct: no system proxy may carry this request
+    request.Option[6] := false    ; follow no redirect: the audio goes to 127.0.0.1 or nowhere
+    ; No receive timeout: inference on a long hold can outlast any fixed limit.
+    request.SetTimeouts(0, 2000, 30000, 0)
+    request.Open(method, "http://127.0.0.1:" serverPort serverPath path, true)
+    return request
+}
+
+; Send, then poll, so hotkeys and timers keep running as they did under RunWait.
+; Inference gets no time limit: a long hold on a slow PC takes as long as it takes.
+ServerResponse(request, body := "", limitMs := 0) {
+    began := A_TickCount
+    request.Send(body)
+    while !request.WaitForResponse(0) {
+        if !ServerAlive()
+            throw Error("whisper-server stopped")
+        if (limitMs && A_TickCount - began > limitMs) {
+            request.Abort()
+            throw Error("whisper-server did not answer")
+        }
+        Sleep(10)
+    }
+    return request
+}
+
+; The model is loaded once the health check answers; a short first hold can
+; release before that. The wait is counted from the server's start, so a
+; server that never reports ready costs 10 s once, then one check per release.
+WaitForServer() {
+    global serverReady, serverStarted, serverPort, serverPid
+    while !serverReady && ServerAlive() {
+        if !serverPort
+            serverPort := ListeningPort(serverPid)
+        if serverPort {
+            try {
+                health := ServerResponse(ServerRequest("GET", "/health"), , 2000)
+                serverReady := health.Status = 200 && InStr(health.ResponseText, '"ok"')
+            }
+        }
+        if serverReady || A_TickCount - serverStarted > 10000
+            break
+        Sleep(50)
+    }
+    return serverReady && ServerAlive()
+}
+
+ServerTranscribe(audio, prompt, ctx) {
+    if !WaitForServer()
+        throw Error("whisper-server is not running")
+    fields := Map("response_format", "text", "audio_ctx", ctx)
+    if (prompt != "")
+        fields["prompt"] := prompt
+    boundary := "mictext-" A_TickCount "-" Random(100000, 999999)
+    request := ServerRequest("POST", "/inference")
+    request.SetRequestHeader("Content-Type", "multipart/form-data; boundary=" boundary)
+    ServerResponse(request, MultipartBody(boundary, fields, audio))
+    if !IsTranscript(request.Status, request.GetResponseHeader("Content-Type"))
+        throw Error("whisper-server answered " request.Status ": " request.ResponseText)
+    return request.ResponseText
+}
+
+; The server reports some failures as JSON under status 200. Typed, that
+; would put an error object in the user's document.
+IsTranscript(status, contentType) => status = 200 && InStr(contentType, "text/") = 1
+
+; multipart/form-data as the byte array WinHTTP sends unchanged.
+MultipartBody(boundary, fields, audio) {
+    head := ""
+    for name, value in fields
+        head .= "--" boundary '`r`nContent-Disposition: form-data; name="' name '"`r`n`r`n' value "`r`n"
+    head .= "--" boundary '`r`nContent-Disposition: form-data; name="file"; filename="audio.wav"`r`n'
+        . "Content-Type: audio/wav`r`n`r`n"
+    tail := "`r`n--" boundary "--`r`n"
+    headSize := StrPut(head, "UTF-8") - 1, tailSize := StrPut(tail, "UTF-8") - 1
+    body := ComObjArray(0x11, headSize + audio.Size + tailSize) ; VT_UI1
+    DllCall("oleaut32\SafeArrayAccessData", "ptr", body, "ptr*", &data := 0)
+    StrPut(head, data, headSize, "UTF-8")
+    DllCall("RtlMoveMemory", "ptr", data + headSize, "ptr", audio, "ptr", audio.Size)
+    StrPut(tail, data + headSize + audio.Size, tailSize, "UTF-8")
+    DllCall("oleaut32\SafeArrayUnaccessData", "ptr", body)
+    return body
+}
+
+; The one-shot path, for an install without whisper-server or a server that failed.
+CliTranscribe(audio, prompt, ctx) {
+    global WAV, OUT, WHISPER
+    file := FileOpen(WAV, "w")
+    file.RawWrite(audio)
+    file.Close()
+    promptArg := (prompt = "") ? "" : ' --prompt "' StrReplace(prompt, '"', "") '"'
+    code := RunWait(A_ComSpec ' /c ""' WHISPER '" -m "' ModelPath() '" -f "' WAV '" -nt -np -bs 1 -bo 1 -ac ' ctx promptArg ' > "' OUT '""', , "Hide")
+    if (code != 0)
+        throw Error("whisper-cli exited with " code)
+    return FileRead(OUT, "UTF-8")
+}
+
+; 16 kHz mono 16-bit WAV: the capture's raw samples behind a 44-byte header.
+WavFrom(pcm) {
+    audio := Buffer(44 + pcm.Size)
+    NumPut("uint", 0x46464952, "uint", 36 + pcm.Size, "uint", 0x45564157, ; "RIFF" size "WAVE"
+        "uint", 0x20746D66, "uint", 16, "ushort", 1, "ushort", 1,         ; "fmt " PCM, 1 channel
+        "uint", 16000, "uint", 32000, "ushort", 2, "ushort", 16,          ; rate, bytes/s, align, bits
+        "uint", 0x61746164, "uint", pcm.Size, audio)                      ; "data" size
+    DllCall("RtlMoveMemory", "ptr", audio.Ptr + 44, "ptr", pcm, "ptr", pcm.Size)
+    return audio
+}
+
+; Whisper encodes a 30 s window (1500 frames) however short the clip. Encoding
+; the clip's length alone is about 9x faster but repeated the sentence on 6 of
+; 48 short synthetic clips. None repeated from 384 frames up; the floor here is
+; 512 (AUDIO_CTX_MIN) for margin. 50 frames per second of audio, 32000 bytes
+; per second of capture; 0 is the full window.
+AudioCtx(pcmBytes) {
+    global AUDIO_CTX_MIN
+    ctx := Max(AUDIO_CTX_MIN, Ceil(pcmBytes / 32000 * 50) + 64)
+    return ctx < 1500 ? ctx : 0
+}
+
+; Whisper separates segments with newlines. Typed, a newline is Enter.
+CleanTranscript(text) => Trim(RegExReplace(text, "\s*[\r\n]+\s*", " "), " `t")
+
 Transcribe() {
-    global lastText, lastWin, sinceHook, RAW, WAV, OUT, WHISPER
-    if RunWait('ffmpeg -y -f s16le -ar 16000 -ac 1 -i "' RAW '" "' WAV '"', , "Hide") != 0 {
+    global lastText, lastWin, sinceHook, RAW
+    try {
+        audio := WavFrom(FileRead(RAW, "RAW"))
+        ctx := AudioCtx(audio.Size - 44)
+        prompt := PromptFrom(LoadTerms())
+        try text := ServerTranscribe(audio, prompt, ctx)
+        catch
+            text := CliTranscribe(audio, prompt, ctx)
+    } catch {
+        TrayTip("transcription failed", "MicText")
+        return
+    } finally
         Cleanup()
-        TrayTip("transcription failed", "MicText")
-        return
-    }
-    prompt := StrReplace(PromptFrom(LoadTerms()), '"', "")
-    promptArg := (prompt = "") ? "" : ' --prompt "' prompt '"'
-    code := RunWait(A_ComSpec ' /c ""' WHISPER '" -m "' ModelPath() '" -f "' WAV '" -nt -np' promptArg ' > "' OUT '""', , "Hide")
-    text := ""
-    if (code = 0)
-        try text := Trim(FileRead(OUT, "UTF-8"), " `t`r`n")
-    Cleanup()
-    if (code != 0) {
-        TrayTip("transcription failed", "MicText")
-        return
-    }
+    text := CleanTranscript(text)
     if (text = "" || IsArtifact(text))
         return
     fixed := ApplyTerms(text, LoadTerms())

@@ -23,9 +23,16 @@ function fakeWorker({ elapsedMs = 100, failLoad = false, failDevice = null } = {
   return w
 }
 
-function withGpu(fn) {
+// features: what the adapter reports. null = requestAdapter finds no adapter;
+// 'throw' = requestAdapter rejects.
+function withGpu(fn, features = ['shader-f16']) {
   return async () => {
-    globalThis.navigator.gpu = {}
+    globalThis.navigator.gpu = {
+      requestAdapter: async () => {
+        if (features === 'throw') throw new Error('adapter request failed')
+        return features && { features: new Set(features) }
+      },
+    }
     try {
       await fn()
     } finally {
@@ -65,6 +72,110 @@ describe('createTranscriber', () => {
     expect(t.mode).toBe('unsupported')
     expect(t.state).toBe('unsupported')
     await expect(t.transcribeBlob(new Blob([new Uint8Array([1])]))).rejects.toThrow(/unsupported/)
+  })
+
+  // The WebGPU path needs 16-bit floats. A device without them must load on
+  // wasm at once, not fail a webgpu load (or wait out the stall timer) first.
+  const loadedDevices = async () => {
+    const devices = []
+    const t = createTranscriber({
+      createWorker: () => {
+        const w = fakeWorker()
+        const post = w.postMessage
+        w.postMessage = (msg) => { if (msg.type === 'load') devices.push(msg.device); post(msg) }
+        return w
+      },
+    })
+    await t.load()
+    expect(t.mode).toBe('device')
+    return devices
+  }
+
+  it('an adapter with 16-bit floats loads on webgpu', withGpu(async () => {
+    expect(await loadedDevices()).toEqual(['webgpu'])
+  }))
+
+  it('an adapter without 16-bit floats loads on wasm only', withGpu(async () => {
+    expect(await loadedDevices()).toEqual(['wasm'])
+  }, ['timestamp-query']))
+
+  it('no adapter loads on wasm only', withGpu(async () => {
+    expect(await loadedDevices()).toEqual(['wasm'])
+  }, null))
+
+  it('a failed adapter request loads on wasm only', withGpu(async () => {
+    expect(await loadedDevices()).toEqual(['wasm'])
+  }, 'throw'))
+
+  it('no navigator.gpu loads on wasm only', async () => {
+    expect(await loadedDevices()).toEqual(['wasm'])
+  })
+
+  // An adapter request can hang, as model loads on some adapters do.
+  it('an adapter request that never answers loads on wasm after 3 seconds', async () => {
+    vi.useFakeTimers()
+    globalThis.navigator.gpu = { requestAdapter: () => new Promise(() => {}) }
+    try {
+      const devices = loadedDevices()
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(await devices).toEqual(['wasm'])
+    } finally {
+      delete globalThis.navigator.gpu
+      vi.useRealTimers()
+    }
+  })
+
+  // The element disposes on disconnect; a remount must not leave the first
+  // load's worker running beside the second's with its own copy of the model.
+  it('dispose() while the adapter request is pending starts no worker', withGpu(async () => {
+    const workers = []
+    const t = createTranscriber({ createWorker: () => { const w = fakeWorker(); workers.push(w); return w } })
+    const loading = t.load()
+    t.dispose()
+    await loading
+    expect(workers.length).toBe(0)
+    expect(t.state).toBe('idle') // nothing is loading any more
+    // With a newer load under way, the abandoned one must leave its state alone.
+    const abandoned = t.load()
+    t.dispose()
+    const current = t.load()
+    await abandoned
+    expect(t.state).toBe('loading-model')
+    await current
+    expect(workers.length).toBe(1)
+    expect(t.state).toBe('idle')
+  }))
+
+  // The benchmark is the GPU's first inference and includes compiling its
+  // shaders. A slow one must not hide the mic when wasm would have worked.
+  it('a webgpu benchmark over the threshold is judged again on wasm', withGpu(async () => {
+    const workers = []
+    const t = createTranscriber({
+      createWorker: () => {
+        const w = fakeWorker()
+        const post = w.postMessage
+        w.postMessage = (msg) => {
+          if (msg.type === 'load') w.device = msg.device
+          if (msg.type === 'transcribe' && w.device === 'webgpu') {
+            queueMicrotask(() => w.onmessage({ data: { type: 'result', text: '', elapsedMs: 6000 } }))
+          } else post(msg)
+        }
+        workers.push(w)
+        return w
+      },
+    })
+    await t.load()
+    expect(workers.map((w) => w.device)).toEqual(['webgpu', 'wasm'])
+    expect(workers[0].terminated).toBe(true)
+    expect(t.mode).toBe('device')
+    expect(t.state).toBe('idle')
+  }))
+
+  it('a worker that cannot be constructed degrades instead of rejecting load()', async () => {
+    const t = createTranscriber({ createWorker: () => { throw new Error('blocked by security policy') } })
+    await t.load()
+    expect(t.mode).toBe('unsupported')
+    expect(t.state).toBe('unsupported')
   })
 
   it('webgpu present but broken -> retries wasm and succeeds', withGpu(async () => {
@@ -365,5 +476,24 @@ describe('slow-device policy', () => {
       // leaked timer of the disposed request
       if (workers.length > 1) expect(workers[1].terminated).toBe(false)
     } finally { vi.useRealTimers() }
+  }))
+
+  // A disposed load must stop: its wasm retry would terminate the worker of
+  // the load() that followed.
+  it('dispose() during a webgpu load abandons it and the next load keeps its worker', withGpu(async () => {
+    const workers = []
+    const t = createTranscriber({ createWorker: () => {
+      const w = workers.length === 0 ? silentWorker() : fakeWorker()
+      workers.push(w); return w
+    } })
+    const first = t.load()
+    await new Promise((r) => setTimeout(r, 0)) // the adapter answered; the load message is out
+    expect(workers.length).toBe(1)
+    t.dispose()
+    await Promise.all([first, t.load()])
+    expect(workers.length).toBe(2)
+    expect(workers[1].terminated).toBe(false)
+    expect(t.mode).toBe('device')
+    expect(t.state).toBe('idle')
   }))
 })
