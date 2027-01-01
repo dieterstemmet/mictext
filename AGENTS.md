@@ -1,5 +1,7 @@
 # MicText
 
+This file holds what is true of this repo for every coding agent (`CLAUDE.md` imports it). The owner's rules for all his projects come from his global rules.
+
 On-device speech-to-text — audio never leaves the machine. Embeddable STT library for the web (`npm i mictext`: Whisper in a Web Worker, WebGPU → WASM) plus reference push-to-talk dictation clients for macOS and Windows running whisper.cpp locally. Open-source release (MIT) and the Windows client landed 2026-07-08; "push-to-type" is the planned UX direction, growing toward voice-assistant frontends.
 
 **Privacy is the product.** With defaults, no code path here sends audio or transcripts off the machine — the only network requests are GETs of model files (verified with full network logging, see `web/README.md`) and the Windows client's POST of audio to its own `whisper-server` on `127.0.0.1`. Any change that sends audio or transcripts off-device is a design violation — flag it. Sole exception: the web library's explicit `slowDevice: 'server'` opt-in to a fallback URL the user configures.
@@ -8,13 +10,17 @@ On-device speech-to-text — audio never leaves the machine. Embeddable STT libr
 
 ```bash
 # web/ — the only package.json in the repo
-cd web && npm test                  # vitest run (3 spec files in test/)
+cd web && npm test                  # vitest run (6 spec files in test/)
 cd web && npx vite --port 5199      # demo at /demo/index.html (vite required; plain static server can't resolve bare imports)
 npm pack --dry-run                  # tarball must list only src/, README.md, package.json
 
 # server/ — no venv checked in, create one first
 cd server && python -m venv .venv && .venv/bin/pip install -r requirements.txt pytest httpx
 cd server && .venv/bin/python -m pytest test_app.py -q
+
+# pre-push gate: every push runs ops/gate (web npm test, server pytest). Run it without pushing:
+python ~/.claude/skills/rules/tools/pre-push-gate.py
+# needs `npm ci` in web/ and, once, `pip install -r server/requirements.txt pytest httpx` into the python on PATH (the gate does not use server/.venv)
 
 # desktop clients
 mac/install.sh                                          # Hammerspoon + ffmpeg + whisper-cpp
@@ -37,16 +43,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File win\test\package.ps1
 
 ## Gotchas
 
-- **Dieter also commits from his Mac** — always `git pull` before starting work here, and expect the local branch to sometimes be ahead/behind.
+- **The owner also commits from his Mac** — always `git pull` before starting work here, and expect the local branch to sometimes be ahead/behind.
 - **No server deploy pipeline** — this ships as a library + client installs. `server/DEPLOY.md` is a one-time manual runbook; nothing here auto-deploys.
 - `navigator.gpu` presence != working WebGPU: a failed webgpu model load retries once on a fresh worker with wasm before degrading to `unsupported`/`server` (see `web/README.md`).
 - The demo and tests aren't in the npm tarball (`files: ["src", "README.md"]`) — the demo needs a repo clone.
-- No CI — run web + server tests locally before merge.
+- No hosted CI — run web + server tests locally before merge.
 - **The silence-gate and vocabulary logic is triplicated on purpose** — `web/src/silence.js` and `web/src/terms.js` are the tested reference; `mac/mictext.lua` and `win/mictext.ahk` are hand-ports of them. There is no shared runtime. Windows has PowerShell-driven AHK tests with synthetic audio; Lua has no harness. Keep behavior changes in sync across all three ports. The web-only bits (`framesForRate`, the suspended-`AudioContext` handling) do NOT apply to the desktop clients — astats is fixed-rate; each `silence.js` note says which.
 
-## Conventions
+## Reviews
 
-Follow the standing commit/PR rules. Run built-in code review before merging any PR.
+Follow the standing commit/PR rules. Run the built-in `/code-review` at high effort before merging any PR.
 
 ## Windows capture and packaging
 
